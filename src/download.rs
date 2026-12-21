@@ -12,6 +12,7 @@ fn official(url: &str) -> bool {
     matches!(
         host,
         "software.download.prss.microsoft.com"
+            | "software-static.download.prss.microsoft.com"
             | "software-download.microsoft.com"
             | "download.microsoft.com"
     ) && path
@@ -104,12 +105,16 @@ mod tests {
     #[test]
     fn only_direct_microsoft_iso_links() {
         assert!(official(
+            "https://software-static.download.prss.microsoft.com/dbazure/Windows.iso"
+        ));
+        assert!(official(
             "https://software.download.prss.microsoft.com/db/Win.ISO?token=example"
         ));
         for url in [
             "http://download.microsoft.com/a.iso",
             "https://download.microsoft.com@other.org/a.iso",
             "https://download.microsoft.com.example.org/a.iso",
+            "https://software-static.download.prss.microsoft.com.example.org/a.iso",
             "https://download.microsoft.com/a.html?x=.iso",
         ] {
             assert!(!official(url));
