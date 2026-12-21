@@ -149,6 +149,9 @@ fn test_e2e_flash_arm64_gpt_fat32_and_x64_gpt_ntfs_uefi_ntfs() {
     let loop_arm64 = LoopGuard::attach_new_image(&arm64_img, 128);
 
     let cfg_arm64 = FlashConfig {
+        check_blocks: true,
+        verify: true,
+        windows_to_go: None,
         iso_path: arm64_iso,
         target_device: loop_arm64.dev.clone(),
         scheme: Some(PartitionScheme::Gpt),
@@ -192,6 +195,9 @@ fn test_e2e_flash_arm64_gpt_fat32_and_x64_gpt_ntfs_uefi_ntfs() {
     let loop_x64 = LoopGuard::attach_new_image(&x64_img, 128);
 
     let cfg_x64 = FlashConfig {
+        check_blocks: true,
+        verify: true,
+        windows_to_go: None,
         iso_path: x64_iso,
         target_device: loop_x64.dev.clone(),
         scheme: Some(PartitionScheme::Gpt),
@@ -230,6 +236,9 @@ fn test_e2e_flash_arm64_gpt_fat32_and_x64_gpt_ntfs_uefi_ntfs() {
     // --- 3. x64 ISO -> MBR + NTFS + UEFI:NTFS ---
     let mbr_iso = build_synthetic_windows_iso(tmp.path(), "win11_mbr", true, false);
     let cfg_mbr = FlashConfig {
+        check_blocks: false,
+        verify: false,
+        windows_to_go: None,
         iso_path: mbr_iso,
         target_device: loop_x64.dev.clone(),
         scheme: Some(PartitionScheme::Mbr),

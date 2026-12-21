@@ -46,6 +46,18 @@ enum Commands {
         /// Target whole-disk block device (e.g. /dev/sdb — NOT /dev/sdb1)
         device: PathBuf,
 
+        /// Read the entire drive before erasing; stop at the first unreadable block
+        #[arg(long)]
+        check_blocks: bool,
+
+        /// Remount and verify file contents after flushing
+        #[arg(long)]
+        verify: bool,
+
+        /// Experimental x64 Windows To Go: apply a 1-based WIM/ESD image index
+        #[arg(long)]
+        windows_to_go: Option<u32>,
+
         /// Partition table scheme (default: auto -> GPT for UEFI x64 & ARM64)
         #[arg(long, value_enum)]
         scheme: Option<PartitionScheme>,
@@ -119,6 +131,9 @@ fn main() -> Result<()> {
         Some(Commands::Flash {
             iso,
             device,
+            check_blocks,
+            verify,
+            windows_to_go,
             scheme,
             fs,
             label,
@@ -142,6 +157,9 @@ fn main() -> Result<()> {
                 local_user,
             };
             let cfg = FlashConfig {
+                check_blocks,
+                verify,
+                windows_to_go,
                 iso_path: iso,
                 target_device: device,
                 scheme,

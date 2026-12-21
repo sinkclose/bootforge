@@ -7,3 +7,6 @@ pub mod partition;
 pub mod tui;
 pub mod types;
 pub mod unattend;
+mod verify;
+mod portable;
+mod download;

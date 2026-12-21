@@ -16,6 +16,7 @@ pub const UEFI_NTFS_IMG: &[u8] = include_bytes!("../assets/uefi-ntfs.img");
 #[derive(Debug, Clone)]
 pub struct PartitionLayout {
     pub data_partition: PathBuf,
+    pub esp: Option<PathBuf>,
     pub uefi_ntfs_partition: Option<PathBuf>,
 }
 
@@ -46,23 +47,18 @@ pub fn wipe_and_partition(
 ) -> Result<PartitionLayout> {
     let dev_path = &device.path;
 
-    // 1. Wipe old signatures cleanly
-    let wipe_out = Command::new(resolve_command("wipefs"))
-        .args(["-a", "-f"])
-        .arg(dev_path)
-        .output()
-        .with_context(|| format!("Failed to run wipefs on {}", dev_path.display()))?;
-    if !wipe_out.status.success() {
+    // Never guess the geometry or erase signatures before validating the layout.
+    let sector_size = query_blockdev_u64(dev_path, "--getss")?;
+    let total_bytes = query_blockdev_u64(dev_path, "--getsize64")?;
+    if !(512..=4096).contains(&sector_size) || !sector_size.is_power_of_two() {
+        bail!("Unsupported logical sector size: {sector_size}");
+    }
+    if total_bytes != device.size_bytes || total_bytes % sector_size != 0 {
         bail!(
-            "wipefs failed on {}: {}",
-            dev_path.display(),
-            String::from_utf8_lossy(&wipe_out.stderr)
+            "Unexpected device size for {}. Refresh the drive list.",
+            dev_path.display()
         );
     }
-
-    // 2. Determine logical sector size & total logical sectors (supports both 512B and 4Kn drives)
-    let sector_size = query_blockdev_u64(dev_path, "--getss").unwrap_or(512);
-    let total_bytes = query_blockdev_u64(dev_path, "--getsize64").unwrap_or(device.size_bytes);
     let total_sectors = total_bytes / sector_size;
 
     let mib_sectors = (1024 * 1024) / sector_size; // 2048 for 512B sectors, 256 for 4Kn
@@ -71,7 +67,17 @@ pub fn wipe_and_partition(
 
     let needs_uefi_ntfs = matches!(fs_mode, ResolvedFsMode::NtfsUefiNtfs);
 
+    let portable = fs_mode == ResolvedFsMode::WindowsToGo;
     let script = match (scheme, needs_uefi_ntfs) {
+        (PartitionScheme::Gpt, _) if portable => {
+            let esp_sectors = 512 * mib_sectors;
+            format!(
+                "label: gpt\n\
+                 start={mib_sectors}, size={esp_sectors}, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=\"EFI\"\n\
+                 type=EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, name=\"Windows\"\n"
+            )
+        }
+        (PartitionScheme::Mbr, _) if portable => bail!("Windows To Go requires GPT"),
         (PartitionScheme::Gpt, false) => {
             // Single FAT32 partition with Microsoft Basic Data GUID (universally bootable on UEFI x64 & ARM64
             // AND assigned a drive letter by Windows Setup!)
@@ -112,6 +118,19 @@ pub fn wipe_and_partition(
         }
     };
 
+    let wipe_out = Command::new(resolve_command("wipefs"))
+        .args(["-a", "-f"])
+        .arg(dev_path)
+        .output()
+        .with_context(|| format!("Failed to run wipefs on {}", dev_path.display()))?;
+    if !wipe_out.status.success() {
+        bail!(
+            "wipefs failed on {}: {}",
+            dev_path.display(),
+            String::from_utf8_lossy(&wipe_out.stderr)
+        );
+    }
+
     // 3. Apply partition table via sfdisk
     let mut child = Command::new(resolve_command("sfdisk"))
         .args(["--wipe", "always", "--wipe-partitions", "always"])
@@ -127,7 +146,9 @@ pub fn wipe_and_partition(
             .write_all(script.as_bytes())
             .context("Failed to write sfdisk script")?;
     }
-    let sfdisk_out = child.wait_with_output().context("Failed waiting for sfdisk")?;
+    let sfdisk_out = child
+        .wait_with_output()
+        .context("Failed waiting for sfdisk")?;
     if !sfdisk_out.status.success() {
         bail!(
             "sfdisk failed on {}:\nstdout: {}\nstderr: {}",
@@ -154,7 +175,7 @@ pub fn wipe_and_partition(
     }
 
     let p1 = partition_path(dev_path, 1);
-    let p2 = if needs_uefi_ntfs {
+    let p2 = if needs_uefi_ntfs || portable {
         Some(partition_path(dev_path, 2))
     } else {
         None
@@ -166,8 +187,13 @@ pub fn wipe_and_partition(
     }
 
     Ok(PartitionLayout {
-        data_partition: p1,
-        uefi_ntfs_partition: p2,
+        data_partition: if portable {
+            partition_path(dev_path, 2)
+        } else {
+            p1.clone()
+        },
+        esp: portable.then_some(p1),
+        uefi_ntfs_partition: p2.filter(|_| needs_uefi_ntfs),
     })
 }
 
@@ -186,11 +212,7 @@ fn wait_for_device_node(path: &Path, timeout: Duration) -> Result<()> {
 }
 
 /// Format the main Windows installation data partition as FAT32 or NTFS (quick format).
-pub fn format_data_partition(
-    part_path: &Path,
-    fs_mode: ResolvedFsMode,
-    label: &str,
-) -> Result<()> {
+pub fn format_data_partition(part_path: &Path, fs_mode: ResolvedFsMode, label: &str) -> Result<()> {
     match fs_mode {
         ResolvedFsMode::Fat32 | ResolvedFsMode::Fat32WimSplit => {
             let out = Command::new(resolve_command("mkfs.vfat"))
@@ -206,7 +228,7 @@ pub fn format_data_partition(
                 );
             }
         }
-        ResolvedFsMode::NtfsUefiNtfs => {
+        ResolvedFsMode::NtfsUefiNtfs | ResolvedFsMode::WindowsToGo => {
             let out = Command::new(resolve_command("mkfs.ntfs"))
                 .args(["-f", "-L", label])
                 .arg(part_path)
@@ -229,9 +251,18 @@ pub fn write_uefi_ntfs_partition(part2_path: &Path) -> Result<()> {
     let mut f = OpenOptions::new()
         .write(true)
         .open(part2_path)
-        .with_context(|| format!("Failed to open {} for writing UEFI:NTFS", part2_path.display()))?;
-    f.write_all(UEFI_NTFS_IMG)
-        .with_context(|| format!("Failed to write UEFI:NTFS image to {}", part2_path.display()))?;
+        .with_context(|| {
+            format!(
+                "Failed to open {} for writing UEFI:NTFS",
+                part2_path.display()
+            )
+        })?;
+    f.write_all(UEFI_NTFS_IMG).with_context(|| {
+        format!(
+            "Failed to write UEFI:NTFS image to {}",
+            part2_path.display()
+        )
+    })?;
     f.sync_all()
         .context("Failed to sync UEFI:NTFS partition to disk")?;
     Ok(())
@@ -245,11 +276,21 @@ pub struct MountGuard {
 
 impl MountGuard {
     pub fn mount(part_path: &Path, fs_mode: ResolvedFsMode) -> Result<Self> {
+        Self::open(part_path, fs_mode, false)
+    }
+
+    pub fn read_only(part_path: &Path, fs_mode: ResolvedFsMode) -> Result<Self> {
+        Self::open(part_path, fs_mode, true)
+    }
+
+    fn open(part_path: &Path, fs_mode: ResolvedFsMode, read_only: bool) -> Result<Self> {
         let dir = TempDir::new().context("Failed to create mountpoint directory")?;
+        let access = if read_only { "-r" } else { "-w" };
 
         match fs_mode {
             ResolvedFsMode::Fat32 | ResolvedFsMode::Fat32WimSplit => {
                 let out = Command::new(resolve_command("mount"))
+                    .arg(access)
                     .args(["-t", "vfat", "-o", "utf8,shortname=mixed"])
                     .arg(part_path)
                     .arg(dir.path())
@@ -258,6 +299,7 @@ impl MountGuard {
                 if !out.status.success() {
                     // Retry without extra mount options
                     let retry = Command::new(resolve_command("mount"))
+                        .arg(access)
                         .args(["-t", "vfat"])
                         .arg(part_path)
                         .arg(dir.path())
@@ -272,7 +314,7 @@ impl MountGuard {
                     }
                 }
             }
-            ResolvedFsMode::NtfsUefiNtfs => {
+            ResolvedFsMode::NtfsUefiNtfs | ResolvedFsMode::WindowsToGo => {
                 // Prefer fast in-kernel ntfs3 driver, fallback to FUSE ntfs-3g, then auto
                 let attempts: &[(&str, &[&str])] = &[
                     ("ntfs3", &["-t", "ntfs3", "-o", "iocharset=utf8"]),
@@ -284,7 +326,7 @@ impl MountGuard {
                 let mut last_err = String::new();
                 for (_name, args) in attempts {
                     let mut cmd = Command::new(resolve_command("mount"));
-                    cmd.args(*args).arg(part_path).arg(dir.path());
+                    cmd.arg(access).args(*args).arg(part_path).arg(dir.path());
                     if let Ok(out) = cmd.output() {
                         if out.status.success() {
                             mounted = true;
@@ -341,13 +383,20 @@ impl Drop for MountGuard {
 }
 
 /// Flush block device buffers via `blockdev --flushbufs`.
-pub fn flush_blockdev(dev_path: &Path) {
-    if command_exists("blockdev") {
-        let _ = Command::new(resolve_command("blockdev"))
-            .arg("--flushbufs")
-            .arg(dev_path)
-            .output();
+pub fn flush_blockdev(dev_path: &Path) -> Result<()> {
+    let out = Command::new(resolve_command("blockdev"))
+        .arg("--flushbufs")
+        .arg(dev_path)
+        .output()
+        .with_context(|| format!("Failed to flush {}", dev_path.display()))?;
+    if !out.status.success() {
+        bail!(
+            "Failed to flush {}: {}",
+            dev_path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
+    Ok(())
 }
 
 /// Read kernel dirty + writeback page cache size in bytes from `/proc/meminfo`.

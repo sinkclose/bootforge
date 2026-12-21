@@ -68,6 +68,9 @@ pub fn is_root() -> bool {
 pub fn run_doctor() -> DoctorReport {
     let specs: &[(&str, bool, &str, &str)] = &[
         ("lsblk", true, "USB/disk discovery", "util-linux"),
+        ("curl", false, "Download Microsoft ISO", "curl"),
+        ("wimlib-imagex", false, "Apply Windows To Go images", "wimtools"),
+        ("bcd-sys", false, "Windows To Go boot files", "BCD-SYS"),
         ("sfdisk", true, "GPT/MBR partitioning", "fdisk / util-linux"),
         ("wipefs", true, "Wiping stale partition signatures", "util-linux"),
         ("mkfs.vfat", true, "Formatting FAT32 partitions", "dosfstools"),

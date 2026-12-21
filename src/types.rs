@@ -120,11 +120,13 @@ pub enum ResolvedFsMode {
     Fat32,
     Fat32WimSplit,
     NtfsUefiNtfs,
+    WindowsToGo,
 }
 
 impl fmt::Display for ResolvedFsMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            ResolvedFsMode::WindowsToGo => write!(f, "Windows To Go (NTFS + EFI)"),
             ResolvedFsMode::Fat32 => write!(f, "FAT32 (Secure Boot native)"),
             ResolvedFsMode::Fat32WimSplit => {
                 write!(f, "FAT32 + WIM Split (.swm, Secure Boot native)")
@@ -210,6 +212,9 @@ impl IsoInfo {
 
 #[derive(Debug, Clone)]
 pub struct FlashConfig {
+    pub check_blocks: bool,
+    pub verify: bool,
+    pub windows_to_go: Option<u32>,
     pub iso_path: PathBuf,
     pub target_device: PathBuf,
     pub scheme: Option<PartitionScheme>,
@@ -247,6 +252,9 @@ impl FlashConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlashPhase {
+    Scan,
+    Apply,
+    Verify,
     Preflight,
     Unmount,
     Partition,
@@ -263,6 +271,9 @@ pub enum FlashPhase {
 impl fmt::Display for FlashPhase {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            FlashPhase::Scan => write!(f, "Read-only media scan"),
+            FlashPhase::Apply => write!(f, "Applying Windows To Go"),
+            FlashPhase::Verify => write!(f, "Verifying written files"),
             FlashPhase::Preflight => write!(f, "Preflight & ISO inspection"),
             FlashPhase::Unmount => write!(f, "Unmounting target partitions"),
             FlashPhase::Partition => write!(f, "Wiping & creating partition table"),
@@ -318,6 +329,9 @@ mod tests {
     #[test]
     fn test_label_sanitization() {
         let cfg = FlashConfig {
+            check_blocks: false,
+            verify: false,
+            windows_to_go: None,
             iso_path: PathBuf::from("win.iso"),
             target_device: PathBuf::from("/dev/sdb"),
             scheme: None,

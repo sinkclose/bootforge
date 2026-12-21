@@ -10,7 +10,12 @@ use crate::types::{
     ResolvedFsMode, WIM_SPLIT_CHUNK_MIB, format_bytes,
 };
 use crate::unattend::generate_autounattend_xml;
+use crate::{
+    portable,
+    verify::{self, Manifest},
+};
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -67,7 +72,12 @@ pub fn build_flash_plan(cfg: &FlashConfig) -> Result<FlashPlan> {
     }
 
     let scheme = cfg.scheme.unwrap_or(iso_info.recommended_scheme);
-    let resolved_fs = resolve_fs_mode(&iso_info, cfg.fs_mode)?;
+    let resolved_fs = if let Some(index) = cfg.windows_to_go {
+        portable::validate(cfg, &iso_info, index, device.size_bytes)?;
+        ResolvedFsMode::WindowsToGo
+    } else {
+        resolve_fs_mode(&iso_info, cfg.fs_mode)?
+    };
 
     if cfg.legacy_bios && scheme != PartitionScheme::Mbr {
         bail!("--legacy-bios requires --scheme mbr (GPT is UEFI-only).");
@@ -82,7 +92,10 @@ pub fn build_flash_plan(cfg: &FlashConfig) -> Result<FlashPlan> {
         bail!("Drivers directory does not exist: {}", drv.display());
     }
 
-    let is_ntfs = matches!(resolved_fs, ResolvedFsMode::NtfsUefiNtfs);
+    let is_ntfs = matches!(
+        resolved_fs,
+        ResolvedFsMode::NtfsUefiNtfs | ResolvedFsMode::WindowsToGo
+    );
     let volume_label = cfg.sanitized_label(is_ntfs);
 
     Ok(FlashPlan {
@@ -133,6 +146,29 @@ pub fn flash_windows_usb(
         emit(&events, FlashEvent::Log(format!("Note: {w}")));
     }
 
+    let iso_source = if cfg.windows_to_go.is_some() || !cfg.dry_run {
+        emit(&events, FlashEvent::Phase(FlashPhase::MountIso));
+        Some(IsoSource::open(&cfg.iso_path)?)
+    } else {
+        None
+    };
+    let portable_image = if let Some(index) = cfg.windows_to_go {
+        let rel = plan
+            .iso_info
+            .install_wim_path
+            .as_ref()
+            .or(plan.iso_info.install_esd_path.as_ref())
+            .context("No Windows image")?;
+        let path =
+            find_case_insensitive_path(iso_source.as_ref().context("ISO not open")?.root(), rel)
+                .context("Cannot locate Windows image in ISO")?;
+        let name = portable::inspect(&path, index, plan.target_size_bytes)?;
+        emit(&events, FlashEvent::Log(format!("Windows To Go: {name}")));
+        Some((path, index))
+    } else {
+        None
+    };
+
     if cfg.dry_run {
         emit(
             &events,
@@ -150,7 +186,11 @@ pub fn flash_windows_usb(
         return Ok(plan);
     }
 
+    let iso_source = iso_source.context("ISO not open")?;
     let device = validate_target_device(&cfg.target_device, cfg.allow_non_removable)?;
+    if device.path != plan.target_path || device.size_bytes != plan.target_size_bytes {
+        bail!("Target changed during preparation");
+    }
 
     // 1. Unmount any active partitions on the USB stick
     emit(&events, FlashEvent::Phase(FlashPhase::Unmount));
@@ -163,6 +203,19 @@ pub fn flash_windows_usb(
     } else {
         for mp in unmounted {
             emit(&events, FlashEvent::Log(format!("Unmounted {mp}")));
+        }
+    }
+
+    if cfg.check_blocks {
+        emit(&events, FlashEvent::Phase(FlashPhase::Scan));
+        verify::scan(&device.path, device.size_bytes, &events)?;
+        let current = validate_target_device(&cfg.target_device, cfg.allow_non_removable)?;
+        if current.path != device.path
+            || current.serial != device.serial
+            || current.size_bytes != device.size_bytes
+            || !current.all_mountpoints().is_empty()
+        {
+            bail!("Target changed or remounted during media scan");
         }
     }
 
@@ -208,145 +261,65 @@ pub fn flash_windows_usb(
         );
     }
 
-    // 5. Open ISO & mount target data partition
-    emit(&events, FlashEvent::Phase(FlashPhase::MountIso));
-    let iso_source = IsoSource::open(&cfg.iso_path)?;
-    emit(
-        &events,
-        FlashEvent::Log(if iso_source.is_loop_mounted() {
-            format!("Mounted ISO via kernel loop at {}", iso_source.root().display())
-        } else {
-            format!(
-                "Extracted ISO via userspace fallback to {}",
-                iso_source.root().display()
-            )
-        }),
-    );
-
-    let target_mount = MountGuard::mount(&layout.data_partition, plan.resolved_fs)?;
-    emit(
-        &events,
-        FlashEvent::Log(format!(
-            "Mounted target partition at {}",
-            target_mount.path().display()
-        )),
-    );
-
-    // 6. Copy ISO files with streaming progress (skipping install.wim if Fat32WimSplit)
-    emit(&events, FlashEvent::Phase(FlashPhase::CopyFiles));
-    let skip_wim_rel = if matches!(plan.resolved_fs, ResolvedFsMode::Fat32WimSplit) {
-        plan.iso_info.install_wim_path.clone()
+    let mut data = Manifest::default();
+    let mut boot = Manifest::default();
+    let (target_mount, esp) = if let Some((wim, index)) = portable_image {
+        emit(&events, FlashEvent::Phase(FlashPhase::Apply));
+        let (windows, esp) = portable::apply(&wim, index, &layout)?;
+        (windows, Some(esp))
     } else {
-        None
+        let target_mount = MountGuard::mount(&layout.data_partition, plan.resolved_fs)?;
+        write_installer(cfg, &plan, &iso_source, &target_mount, &events, &mut data)?;
+        (target_mount, None)
     };
-
-    let (files_to_copy, total_copy_bytes) =
-        collect_files_to_copy(iso_source.root(), skip_wim_rel.as_deref())?;
-    copy_files_with_progress(
-        iso_source.root(),
-        target_mount.path(),
-        &files_to_copy,
-        total_copy_bytes,
-        &events,
-    )?;
-
-    // 7. Split install.wim -> install.swm if FAT32 + WIM split mode
-    if let Some(ref wim_rel) = skip_wim_rel {
-        emit(&events, FlashEvent::Phase(FlashPhase::SplitWim));
-        let src_wim = find_case_insensitive_path(iso_source.root(), wim_rel)
-            .with_context(|| format!("Could not locate {wim_rel} inside mounted ISO"))?;
-        let dst_parent = target_mount
-            .path()
-            .join(Path::new(wim_rel).parent().unwrap_or(Path::new("sources")));
-        fs::create_dir_all(&dst_parent)?;
-        let dst_swm = dst_parent.join("install.swm");
-
+    if cfg.verify {
         emit(
             &events,
-            FlashEvent::Log(format!(
-                "Splitting {} -> {} ({} MiB chunks for Secure Boot FAT32)...",
-                src_wim.display(),
-                dst_swm.display(),
-                WIM_SPLIT_CHUNK_MIB
-            )),
+            FlashEvent::Log("Hashing generated files before unmount...".into()),
         );
-        run_wimsplit(&src_wim, &dst_swm, WIM_SPLIT_CHUNK_MIB, &events)?;
-    }
-
-    // 8. Post-processing: missing EFI bootloader fallback, autounattend.xml, drivers, legacy BIOS
-    emit(&events, FlashEvent::Phase(FlashPhase::PostProcess));
-
-    // Legacy Windows 7/8 x64 ISO fix: extract bootmgfw.efi if efi/boot/bootx64.efi is absent
-    if !plan.iso_info.has_uefi_bootloader()
-        && command_exists("wimextract")
-        && let Some(ref wim_rel) = plan.iso_info.install_wim_path
-        && let Some(src_wim) = find_case_insensitive_path(iso_source.root(), wim_rel)
-    {
-        emit(
-            &events,
-            FlashEvent::Log(
-                "Attempting to extract missing efi/boot/bootx64.efi from install.wim...".to_string(),
-            ),
-        );
-        if let Err(err) = extract_legacy_bootx64(&src_wim, target_mount.path()) {
-            emit(
-                &events,
-                FlashEvent::Log(format!(
-                    "Warning: could not extract bootmgfw.efi automatically: {err}"
-                )),
-            );
-        } else {
-            emit(
-                &events,
-                FlashEvent::Log("Extracted efi/boot/bootx64.efi successfully.".to_string()),
-            );
+        data.capture_generated(target_mount.path())?;
+        if let Some(efi) = &esp {
+            boot.capture_generated(efi.path())?;
         }
     }
-
-    // Generate Rufus-style autounattend.xml
-    if let Some(xml) = generate_autounattend_xml(&plan.iso_info.arch, &cfg.tweaks) {
-        let dest_xml = target_mount.path().join("autounattend.xml");
-        fs::write(&dest_xml, xml.as_bytes())
-            .with_context(|| format!("Failed to write {}", dest_xml.display()))?;
-        emit(
-            &events,
-            FlashEvent::Log(format!(
-                "Wrote autounattend.xml for architecture: {}",
-                plan.iso_info.arch
-            )),
-        );
-    }
-
-    // Copy optional Windows PE / ARM64 drivers into $WinPEDriver$
-    if let Some(ref drv_dir) = cfg.drivers_dir {
-        let dest_drv = target_mount.path().join("$WinPEDriver$");
-        fs::create_dir_all(&dest_drv)?;
-        let count = copy_dir_recursive(drv_dir, &dest_drv)?;
-        emit(
-            &events,
-            FlashEvent::Log(format!(
-                "Copied {count} driver files into $WinPEDriver$ for Windows Setup."
-            )),
-        );
-    }
-
-    // Optional Legacy BIOS bootloader installation (MBR + x64)
-    if cfg.legacy_bios {
-        install_legacy_bios_bootloader(&device.path, target_mount.path(), &events)?;
+    if let Some(efi) = esp {
+        efi.unmount()?;
     }
 
     // 9. Clean unmount + real kernel write-cache flush with live dirty-byte monitoring
     emit(&events, FlashEvent::Phase(FlashPhase::SyncBuffers));
     emit(
         &events,
-        FlashEvent::Log("Unmounting target filesystem and flushing kernel write buffers...".to_string()),
+        FlashEvent::Log(
+            "Unmounting target filesystem and flushing kernel write buffers...".to_string(),
+        ),
     );
 
     // Unmount first so filesystem metadata is finalized before sync/flushbufs
     drop(iso_source);
     target_mount.unmount()?;
 
-    sync_with_live_monitoring(&device.path, &events);
+    sync_with_live_monitoring(&device.path, &events)?;
+    if cfg.verify {
+        emit(&events, FlashEvent::Phase(FlashPhase::Verify));
+        let mounted = MountGuard::read_only(&layout.data_partition, plan.resolved_fs)?;
+        data.verify(mounted.path(), &events)?;
+        mounted.unmount()?;
+        if let Some(path) = &layout.esp {
+            let mounted = MountGuard::read_only(path, ResolvedFsMode::Fat32)?;
+            boot.verify(mounted.path(), &events)?;
+            mounted.unmount()?;
+        }
+        if let Some(path) = &layout.uefi_ntfs_partition {
+            let expected = crate::partition::UEFI_NTFS_IMG;
+            let mut actual = vec![0; expected.len()];
+            File::open(path)?.read_exact(&mut actual)?;
+            if actual != expected {
+                bail!("UEFI:NTFS verification failed");
+            }
+        }
+        emit(&events, FlashEvent::Log("Verification passed.".into()));
+    }
 
     let summary = format!(
         "Successfully created bootable Windows {} USB on {} ({} / {})!",
@@ -364,6 +337,135 @@ pub fn flash_windows_usb(
     );
 
     Ok(plan)
+}
+
+fn write_installer(
+    cfg: &FlashConfig,
+    plan: &FlashPlan,
+    iso_source: &IsoSource,
+    target_mount: &MountGuard,
+    events: &Option<Sender<FlashEvent>>,
+    data: &mut Manifest,
+) -> Result<()> {
+    emit(
+        events,
+        FlashEvent::Log(format!(
+            "Mounted target partition at {}",
+            target_mount.path().display()
+        )),
+    );
+
+    // 6. Copy ISO files with streaming progress (skipping install.wim if Fat32WimSplit)
+    emit(events, FlashEvent::Phase(FlashPhase::CopyFiles));
+    let skip_wim_rel = if matches!(plan.resolved_fs, ResolvedFsMode::Fat32WimSplit) {
+        plan.iso_info.install_wim_path.clone()
+    } else {
+        None
+    };
+
+    let (files_to_copy, total_copy_bytes) =
+        collect_files_to_copy(iso_source.root(), skip_wim_rel.as_deref())?;
+    copy_files_with_progress(
+        iso_source.root(),
+        target_mount.path(),
+        &files_to_copy,
+        total_copy_bytes,
+        events,
+        cfg.verify.then_some(data),
+    )?;
+
+    // 7. Split install.wim -> install.swm if FAT32 + WIM split mode
+    if let Some(ref wim_rel) = skip_wim_rel {
+        emit(events, FlashEvent::Phase(FlashPhase::SplitWim));
+        let src_wim = find_case_insensitive_path(iso_source.root(), wim_rel)
+            .with_context(|| format!("Could not locate {wim_rel} inside mounted ISO"))?;
+        let dst_parent = target_mount
+            .path()
+            .join(Path::new(wim_rel).parent().unwrap_or(Path::new("sources")));
+        fs::create_dir_all(&dst_parent)?;
+        let dst_swm = dst_parent.join("install.swm");
+
+        emit(
+            events,
+            FlashEvent::Log(format!(
+                "Splitting {} -> {} ({} MiB chunks for Secure Boot FAT32)...",
+                src_wim.display(),
+                dst_swm.display(),
+                WIM_SPLIT_CHUNK_MIB
+            )),
+        );
+        run_wimsplit(&src_wim, &dst_swm, WIM_SPLIT_CHUNK_MIB, events)?;
+    }
+
+    // 8. Post-processing: missing EFI bootloader fallback, autounattend.xml, drivers, legacy BIOS
+    emit(events, FlashEvent::Phase(FlashPhase::PostProcess));
+
+    // Legacy Windows 7/8 x64 ISO fix: extract bootmgfw.efi if efi/boot/bootx64.efi is absent
+    if !plan.iso_info.has_uefi_bootloader()
+        && command_exists("wimextract")
+        && let Some(ref wim_rel) = plan.iso_info.install_wim_path
+        && let Some(src_wim) = find_case_insensitive_path(iso_source.root(), wim_rel)
+    {
+        emit(
+            events,
+            FlashEvent::Log(
+                "Attempting to extract missing efi/boot/bootx64.efi from install.wim..."
+                    .to_string(),
+            ),
+        );
+        if let Err(err) = extract_legacy_bootx64(&src_wim, target_mount.path()) {
+            emit(
+                events,
+                FlashEvent::Log(format!(
+                    "Warning: could not extract bootmgfw.efi automatically: {err}"
+                )),
+            );
+        } else {
+            emit(
+                events,
+                FlashEvent::Log("Extracted efi/boot/bootx64.efi successfully.".to_string()),
+            );
+        }
+    }
+
+    // Generate Rufus-style autounattend.xml
+    if let Some(xml) = generate_autounattend_xml(&plan.iso_info.arch, &cfg.tweaks) {
+        let dest_xml = target_mount.path().join("autounattend.xml");
+        fs::write(&dest_xml, xml.as_bytes())
+            .with_context(|| format!("Failed to write {}", dest_xml.display()))?;
+        if cfg.verify {
+            data.record(
+                Path::new("autounattend.xml"),
+                Sha256::new_with_prefix(xml.as_bytes()),
+            );
+        }
+        emit(
+            events,
+            FlashEvent::Log(format!(
+                "Wrote autounattend.xml for architecture: {}",
+                plan.iso_info.arch
+            )),
+        );
+    }
+
+    // Copy optional Windows PE / ARM64 drivers into $WinPEDriver$
+    if let Some(ref drv_dir) = cfg.drivers_dir {
+        let dest_drv = target_mount.path().join("$WinPEDriver$");
+        fs::create_dir_all(&dest_drv)?;
+        let count = copy_dir_recursive(drv_dir, &dest_drv)?;
+        emit(
+            events,
+            FlashEvent::Log(format!(
+                "Copied {count} driver files into $WinPEDriver$ for Windows Setup."
+            )),
+        );
+    }
+
+    // Optional Legacy BIOS bootloader installation (MBR + x64)
+    if cfg.legacy_bios {
+        install_legacy_bios_bootloader(&plan.target_path, target_mount.path(), events)?;
+    }
+    Ok(())
 }
 
 struct CopyFileEntry {
@@ -411,6 +513,7 @@ fn copy_files_with_progress(
     files: &[CopyFileEntry],
     total_bytes: u64,
     events: &Option<Sender<FlashEvent>>,
+    mut manifest: Option<&mut Manifest>,
 ) -> Result<()> {
     // Recreate directory skeleton first (preserves empty dirs too)
     for entry in WalkDir::new(iso_root).follow_links(false) {
@@ -442,6 +545,7 @@ fn copy_files_with_progress(
             .with_context(|| format!("Failed to create target file {}", dst_path.display()))?;
 
         let rel_display = rel_path.to_string_lossy().to_string();
+        let mut hash = manifest.as_ref().map(|_| Sha256::new());
 
         loop {
             let n = src
@@ -452,11 +556,15 @@ fn copy_files_with_progress(
             }
             dst.write_all(&buf[..n])
                 .with_context(|| format!("Failed writing {}", dst_path.display()))?;
+            if let Some(hash) = &mut hash {
+                hash.update(&buf[..n]);
+            }
             bytes_copied = bytes_copied.saturating_add(n as u64);
             since_sync = since_sync.saturating_add(n as u64);
 
             if since_sync >= FSYNC_INTERVAL_BYTES {
-                let _ = dst.sync_data();
+                dst.sync_data()
+                    .with_context(|| format!("Failed syncing {}", dst_path.display()))?;
                 since_sync = 0;
             }
 
@@ -472,9 +580,16 @@ fn copy_files_with_progress(
                 last_emit = Instant::now();
             }
         }
-        let _ = dst.sync_data();
+        dst.sync_all()
+            .with_context(|| format!("Failed syncing {}", dst_path.display()))?;
+        if let (Some(data), Some(hash)) = (manifest.as_deref_mut(), hash) {
+            data.record(rel_path, hash);
+        }
     }
 
+    if bytes_copied != total_bytes {
+        bail!("Incomplete copy: expected {total_bytes} bytes, copied {bytes_copied}");
+    }
     emit(
         events,
         FlashEvent::CopyProgress {
@@ -666,12 +781,12 @@ fn install_legacy_bios_bootloader(
     Ok(())
 }
 
-fn sync_with_live_monitoring(dev_path: &Path, events: &Option<Sender<FlashEvent>>) {
+fn sync_with_live_monitoring(dev_path: &Path, events: &Option<Sender<FlashEvent>>) -> Result<()> {
     let dev = dev_path.to_path_buf();
     let handle = thread::spawn(move || {
         // SAFETY: libc::sync() is a safe POSIX syscall that flushes all dirty buffers to disk.
         unsafe { libc::sync() };
-        flush_blockdev(&dev);
+        flush_blockdev(&dev)
     });
 
     while !handle.is_finished() {
@@ -679,6 +794,28 @@ fn sync_with_live_monitoring(dev_path: &Path, events: &Option<Sender<FlashEvent>
         emit(events, FlashEvent::SyncProgress { dirty_bytes: dirty });
         thread::sleep(Duration::from_millis(200));
     }
-    let _ = handle.join();
+    handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("Device flush worker panicked"))??;
     emit(events, FlashEvent::SyncProgress { dirty_bytes: 0 });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_source_is_not_reported_as_a_complete_copy() {
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let file = source.path().join("setup.exe");
+        fs::write(&file, b"original").unwrap();
+        let (files, total) = collect_files_to_copy(source.path(), None).unwrap();
+        fs::write(file, b"short").unwrap();
+        let err =
+            copy_files_with_progress(source.path(), target.path(), &files, total, &None, None)
+                .unwrap_err();
+        assert!(err.to_string().contains("Incomplete copy"));
+    }
 }

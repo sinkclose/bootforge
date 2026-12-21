@@ -21,6 +21,49 @@ sudo dildows-deployer
 sudo dildows-deployer tui --iso /path/to/Windows.iso
 ```
 
+Use a mouse-capable terminal (72 x 20 or larger) or navigate with `Tab` / `Shift+Tab`.
+Click a drive, setting or checkbox. Scroll over the drive list or ISO field to cycle choices.
+`O` opens the ISO browser; click a directory or file, or use arrows, `Enter` and `Backspace`.
+Click a text field to edit it; `Enter` applies changes and `Esc` cancels.
+`R` refreshes drives, `A` toggles all disks and `Q` quits setup.
+**Review & write** opens a separate erase confirmation. Check the target path and size
+before clicking **Erase and write** or pressing `Y`. `Esc` cancels.
+
+**P — Write options** toggles the read scan (`B`), SHA-256 verification (`V`) and
+experimental Windows To Go (`W`). Use `+` / `-` to select the WIM/ESD image index.
+All three features are off by default.
+
+**D — Download** accepts a direct HTTPS ISO link from Microsoft's
+[Windows 11 x64](https://www.microsoft.com/software-download/windows11) or
+[Windows 11 ARM64](https://www.microsoft.com/software-download/windows11arm64)
+download page. Select a language on the site, copy the final download link, paste
+it into the TUI and press `Enter`. Requires `curl`. The downloader does not follow
+redirects. `Esc` cancels and removes the partial file. The resulting `Windows-*.iso`
+is saved in the current directory and selected after inspection. Run the TUI without
+sudo to download as your own user. Inspection is not a signature check; compare
+the ISO's SHA-256 with the value published by Microsoft.
+
+### Windows To Go (experimental)
+
+For x64 UEFI only, use a dedicated USB SSD of at least 32 GB (64 GB or larger
+recommended). This mode creates a GPT with a 512 MiB FAT32 EFI system partition
+and an NTFS Windows volume. It applies the specified image directly to NTFS and
+uses [BCD-SYS](https://github.com/jpz4085/BCD-SYS) with the USB ESP explicitly
+selected, not the host ESP. Install `wimlib-imagex` with NTFS support, `bcd-sys`
+and its Linux dependencies (`hivexsh`, `hivexregedit`, `setfattr`, `fatattr`,
+`peres`, `xxd`). Installer tweaks, driver injection and legacy BIOS are not used.
+
+Use `wimlib-imagex info /path/to/sources/install.wim` on a mounted ISO to identify
+the edition index (or use `install.esd`). Check the plan with `--dry-run` first:
+
+```bash
+dildows-deployer flash /path/to/Windows.iso /dev/sdX --windows-to-go 1 --dry-run
+```
+
+This is an experimental portable deployment, not a guarantee of boot support
+for every Windows edition or device. It does not configure Windows SAN policy
+to keep internal drives offline. Do not assume the host's drives will be hidden.
+
 ### CLI
 
 ```bash
@@ -59,6 +102,9 @@ dildows-deployer flash /path/to/Windows.iso /dev/sdX --dry-run
 
 ### Flash Flags
 
+- `--check-blocks` — Read the whole target before erasing, stopping on the first I/O error. This does not test writes or detect fake capacity.
+- `--verify` — Flush and remount read-only, then compare SHA-256 hashes. Copied files are hashed from the ISO stream; generated files (including split WIMs and applied Windows files) are hashed before unmount and checked for persistence. The raw UEFI:NTFS image is compared byte-for-byte.
+- `--windows-to-go <INDEX>` — Apply the selected 1-based x64 Windows image instead of creating an installer.
 - `--scheme <gpt|mbr>` — Partition table (default: `gpt`)
 - `--fs <auto|fat32|ntfs>` — Filesystem mode (default: `auto`)
 - `--label <LABEL>` — Volume label (default: `WIN_INSTALL`)

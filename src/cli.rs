@@ -149,6 +149,7 @@ pub fn cmd_inspect(iso_path: &Path) -> Result<()> {
     println!(
         "Secure Boot:        {}",
         match info.recommended_fs {
+            ResolvedFsMode::WindowsToGo => "Depends on the installed Windows bootloader",
             ResolvedFsMode::Fat32 | ResolvedFsMode::Fat32WimSplit =>
                 "Compatible (native Microsoft signed EFI bootloader)",
             ResolvedFsMode::NtfsUefiNtfs =>
@@ -237,11 +238,16 @@ pub fn cmd_flash(cfg: FlashConfig, yes: bool) -> Result<()> {
     println!("Partition Scheme: {}", plan.scheme);
     println!("Filesystem Mode:  {}", plan.resolved_fs);
     println!("Volume Label:     {}", plan.volume_label);
+    println!("Read scan:        {} | Verify: {}", cfg.check_blocks, cfg.verify);
+    if let Some(index) = cfg.windows_to_go {
+        println!("Windows To Go:    image #{index} (experimental)");
+    }
     println!(
         "Secure Boot:      {}",
         match plan.resolved_fs {
             ResolvedFsMode::Fat32 | ResolvedFsMode::Fat32WimSplit => "Supported natively",
             ResolvedFsMode::NtfsUefiNtfs => "Requires Secure Boot OFF (UEFI:NTFS)",
+            ResolvedFsMode::WindowsToGo => "Depends on the installed Windows bootloader",
         }
     );
     if plan.will_write_autounattend {
@@ -305,7 +311,7 @@ pub fn cmd_flash(cfg: FlashConfig, yes: bool) -> Result<()> {
                 }
 
                 match phase {
-                    FlashPhase::CopyFiles => {
+                    FlashPhase::CopyFiles | FlashPhase::Scan => {
                         let pb = ProgressBar::new(plan.iso_info.total_content_bytes);
                         pb.set_style(
                             ProgressStyle::with_template(
@@ -317,7 +323,7 @@ pub fn cmd_flash(cfg: FlashConfig, yes: bool) -> Result<()> {
                         pb.enable_steady_tick(Duration::from_millis(120));
                         copy_bar = Some(pb);
                     }
-                    FlashPhase::SyncBuffers | FlashPhase::SplitWim => {
+                    FlashPhase::SyncBuffers | FlashPhase::SplitWim | FlashPhase::Apply | FlashPhase::Verify => {
                         let sp = ProgressBar::new_spinner();
                         sp.set_style(
                             ProgressStyle::with_template("{spinner:.yellow} [{elapsed_precise}] {msg}")
