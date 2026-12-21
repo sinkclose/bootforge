@@ -1,0 +1,24 @@
+[package]
+name = "dildows-deployer"
+version = "0.1.0"
+edition = "2024"
+description = "Rufus-like Linux tool in Rust for creating bootable Windows USB drives (x64 & ARM64)"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.28"
+indicatif = "0.17"
+libc = "0.2"
+ratatui = "0.29"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.14"
+walkdir = "2.5"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
