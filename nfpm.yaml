@@ -1,0 +1,43 @@
+name: dildows-deployer
+arch: ${PACKAGE_ARCH}
+version: ${PACKAGE_VERSION}
+release: 1
+platform: linux
+section: utils
+maintainer: sinkclose <sinkclose@users.noreply.github.com>
+homepage: https://github.com/sinkclose/dildows-deployer
+description: Create bootable Windows USB drives from a terminal
+license: GPL-3.0-or-later
+contents:
+  - src: ${BINARY}
+    dst: /usr/bin/dildows-deployer
+    file_info:
+      mode: 0755
+  - src: README.md
+    dst: /usr/share/doc/dildows-deployer/README.md
+    file_info:
+      mode: 0644
+overrides:
+  deb:
+    depends:
+      - util-linux
+      - fdisk
+      - mount
+      - dosfstools
+      - ntfs-3g
+      - 7zip | p7zip-full
+      - wimtools
+      - aria2
+  rpm:
+    depends:
+      - util-linux
+      - dosfstools
+      - /usr/bin/7z
+      - /usr/bin/aria2c
+    recommends:
+      - /usr/sbin/mkfs.ntfs
+      - /usr/bin/wimsplit
+  archlinux:
+    depends: [util-linux, dosfstools, ntfs-3g, 7zip, wimlib, aria2]
+  apk:
+    depends: [util-linux, sfdisk, lsblk, wipefs, mount, umount, util-linux-misc, dosfstools, ntfs-3g, 7zip, aria2]

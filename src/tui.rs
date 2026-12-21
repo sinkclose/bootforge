@@ -1,11 +1,12 @@
 use crate::device::{BlockDevice, list_block_devices};
 use crate::doctor::is_root;
-use crate::download::Download;
+use crate::download::{CATALOG, Download};
 use crate::flasher::{build_flash_plan, flash_windows_usb};
-use crate::iso::inspect_iso;
+use crate::iso::{self, inspect_iso};
+use crate::locale::{self, Text};
 use crate::types::{
     FlashConfig, FlashEvent, FlashPhase, FsMode, IsoInfo, PartitionScheme, ResolvedFsMode,
-    Win11Tweaks, format_bytes,
+    Win11Tweaks,
 };
 use anyhow::Result;
 use crossterm::event::{
@@ -90,20 +91,17 @@ impl SchemeChoice {
             SchemeChoice::Mbr => Some(PartitionScheme::Mbr),
         }
     }
+}
 
-    fn label(self) -> &'static str {
-        match self {
-            SchemeChoice::Auto => "Auto",
-            SchemeChoice::Gpt => "GPT",
-            SchemeChoice::Mbr => "MBR",
-        }
-    }
+fn format_bytes(bytes: u64) -> String {
+    crate::types::format_bytes(bytes).to_ascii_lowercase()
 }
 
 enum AppScreen {
     Configure,
     Options,
     Download {
+        selection: Option<usize>,
         url: String,
         job: Option<Download>,
         error: String,
@@ -154,6 +152,7 @@ impl Browser {
 
 #[derive(Clone, Copy)]
 enum Target {
+    Catalog(usize),
     Key(KeyCode),
     Field(FocusField),
     Devices,
@@ -176,6 +175,7 @@ struct FlashRuntime {
 }
 
 struct App {
+    ui: &'static Text,
     check_blocks: bool,
     verify: bool,
     portable: bool,
@@ -206,7 +206,9 @@ struct App {
 
 impl App {
     fn empty() -> Self {
+        let ui = locale::detect();
         Self {
+            ui,
             check_blocks: false,
             verify: false,
             portable: false,
@@ -224,7 +226,7 @@ impl App {
             iso_error: None,
             scheme: SchemeChoice::Auto,
             fs_mode: FsMode::Auto,
-            label: "WIN_INSTALL".to_string(),
+            label: "win_install".to_string(),
             tweaks: Win11Tweaks {
                 bypass_hw_checks: true,
                 bypass_nro: true,
@@ -233,7 +235,7 @@ impl App {
                 local_user: None,
             },
             local_user_buf: String::new(),
-            status_msg: "Select a USB drive and a Windows x64/ARM64 ISO image.".to_string(),
+            status_msg: ui.select.into(),
             flash_rt: None,
         }
     }
@@ -267,15 +269,12 @@ impl App {
                 };
                 self.devices = list;
                 self.device_state.select(selected);
-                self.status_msg = format!(
-                    "{} drives found. Select a target and a Windows ISO.",
-                    self.devices.len()
-                );
+                self.status_msg = self.ui.select.into();
             }
             Err(e) => {
                 self.devices.clear();
                 self.device_state.select(None);
-                self.status_msg = format!("Error scanning drives: {e}");
+                self.status_msg = format!("{}: {e}", self.ui.scan_error);
             }
         }
     }
@@ -307,18 +306,15 @@ impl App {
     }
 
     fn build_config(&self) -> Result<FlashConfig, String> {
-        let dev = self.selected_device().ok_or_else(|| {
-            "No USB drive selected. Plug in a USB drive and press 'r'.".to_string()
-        })?;
+        let dev = self
+            .selected_device()
+            .ok_or_else(|| self.ui.no_drive.to_string())?;
         if dev.is_system_disk {
-            return Err(format!(
-                "Refusing to select protected system disk {}",
-                dev.path.display()
-            ));
+            return Err(format!("{}: {}", self.ui.protected, dev.path.display()));
         }
         let iso = PathBuf::from(self.iso_path.trim());
         if !iso.is_file() {
-            return Err(format!("ISO file not found: {}", iso.display()));
+            return Err(format!("{}: {}", self.ui.missing, iso.display()));
         }
         let mut tweaks = self.tweaks.clone();
         let u = self.local_user_buf.trim();
@@ -358,9 +354,9 @@ impl App {
     }
 
     fn prepare_confirm(&mut self) {
+        let ui = self.ui;
         if !is_root() {
-            self.status_msg =
-                "Root required to flash! Restart with `sudo dildows-deployer`.".to_string();
+            self.status_msg = ui.root.into();
             return;
         }
         let cfg = match self.build_config() {
@@ -373,39 +369,55 @@ impl App {
         match build_flash_plan(&cfg) {
             Ok(plan) => {
                 let sb = match plan.resolved_fs {
-                    ResolvedFsMode::Fat32 | ResolvedFsMode::Fat32WimSplit => "Secure Boot ON ok",
-                    ResolvedFsMode::NtfsUefiNtfs => "Disable Secure Boot (UEFI:NTFS)",
-                    ResolvedFsMode::WindowsToGo => "Depends on Windows bootloader",
+                    ResolvedFsMode::Fat32 | ResolvedFsMode::Fat32WimSplit => ui.supported,
+                    ResolvedFsMode::NtfsUefiNtfs => ui.disable,
+                    ResolvedFsMode::WindowsToGo => ui.depends,
                 };
                 let summary = vec![
                     format!(
-                        "Target USB:  {} ({})",
+                        "{}: {} ({})",
+                        ui.target,
                         plan.target_path.display(),
                         format_bytes(plan.target_size_bytes)
                     ),
-                    format!("Mode:        {}", self.mode_label()),
-                    format!("Scan: {}    Verify: {}", self.check_blocks, self.verify),
-                    format!("Arch:        {}", plan.iso_info.arch),
-                    format!("Scheme:      {}", plan.scheme),
-                    format!("Filesystem:  {}", plan.resolved_fs),
-                    format!("Label:       {}", plan.volume_label),
-                    format!("Secure Boot: {sb}"),
-                    format!("ISO:         {}", plan.iso_info.path.display()),
+                    format!("{}: {}", ui.mode, self.mode_label()),
+                    self.checks_label(),
+                    format!(
+                        "{}: {}",
+                        ui.arch,
+                        plan.iso_info.arch.to_string().to_lowercase()
+                    ),
+                    format!("{}: {}", ui.table, plan.scheme.to_string().to_lowercase()),
+                    format!("{}: {}", ui.fs.trim(), ui.filesystem(plan.resolved_fs)),
+                    format!("{}: {}", ui.label, plan.volume_label),
+                    format!("secure boot: {sb}"),
+                    format!("iso: {}", plan.iso_info.path.display()),
                 ];
                 self.screen = AppScreen::Confirm { summary };
             }
             Err(e) => {
-                self.status_msg = format!("Cannot flash: {e}");
+                self.status_msg = format!("{}: {e}", ui.cannot_write);
             }
         }
     }
 
     fn mode_label(&self) -> String {
         if self.portable {
-            format!("Windows To Go #{} (experimental)", self.index)
+            format!("windows to go #{} ({})", self.index, self.ui.experimental)
         } else {
-            "Windows installer".into()
+            self.ui.installer.into()
         }
+    }
+
+    fn checks_label(&self) -> String {
+        let ui = self.ui;
+        format!(
+            "{}: {}    {}: {}",
+            ui.scan,
+            ui.flag(self.check_blocks),
+            ui.verify,
+            ui.flag(self.verify)
+        )
     }
 
     fn poll_download(&mut self) {
@@ -418,12 +430,12 @@ impl App {
                     self.iso_path = path.display().to_string();
                     self.iso_candidates.push(path);
                     self.inspect_current_iso();
-                    self.status_msg = format!("Downloaded {}", self.iso_path);
+                    self.status_msg = format!("{}: {}", self.ui.downloaded, self.iso_path);
                     self.screen = AppScreen::Configure;
                 }
                 Err(e) => {
                     *job = None;
-                    *error = format!("{e:#}");
+                    *error = format!("{}: {e:#}", self.ui.failed_download);
                 }
             }
         }
@@ -459,7 +471,7 @@ impl App {
             current_file: String::new(),
             dirty_bytes: 0,
             started_at: Instant::now(),
-            logs: vec!["Starting Windows USB deployment...".to_string()],
+            logs: vec![self.ui.preflight.into()],
             finished_msg: None,
             error_msg: None,
         });
@@ -486,7 +498,7 @@ impl App {
                         rt.bytes_copied = 0;
                         rt.total_bytes = 0;
                     }
-                    rt.logs.push(format!("==> {p}"));
+                    rt.logs.push(format!("> {}", self.ui.phase(p)));
                 }
                 FlashEvent::Log(line) => {
                     rt.logs.push(line);
@@ -508,11 +520,11 @@ impl App {
                 }
                 FlashEvent::Finished { summary } => {
                     rt.finished_msg = Some(summary.clone());
-                    rt.logs.push(format!("[OK] {summary}"));
+                    rt.logs.push(format!("[ok] {}", self.ui.done));
                 }
                 FlashEvent::Error(e) => {
                     rt.error_msg = Some(e.clone());
-                    rt.logs.push(format!("[ERROR] {e}"));
+                    rt.logs.push(format!("[{}] {e}", self.ui.error));
                 }
             }
         }
@@ -584,7 +596,15 @@ pub fn run_tui(initial_iso: Option<PathBuf>) -> Result<()> {
                 Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved => continue,
                 Event::Mouse(mouse) => handle_mouse(&mut app, mouse, &hits),
                 Event::Paste(text) => {
-                    if let AppScreen::Download { url, job: None, .. } = &mut app.screen {
+                    if let AppScreen::Download {
+                        url,
+                        selection,
+                        error,
+                        job: None,
+                    } = &mut app.screen
+                    {
+                        *selection = None;
+                        error.clear();
                         *url = text.trim().to_owned();
                     } else if app.editing_text {
                         for c in text.chars().filter(|c| !c.is_control()) {
@@ -623,7 +643,7 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, hits: &Hits) -> bool {
                 Target::Field(FocusField::IsoPath) if !app.iso_candidates.is_empty() => {
                     app.focus = FocusField::IsoPath
                 }
-                Target::Files => {}
+                Target::Files | Target::Catalog(_) => {}
                 _ => return false,
             }
             return press(
@@ -642,6 +662,18 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, hits: &Hits) -> bool {
         press(app, KeyCode::Enter);
     }
     match target {
+        Target::Catalog(index) => {
+            if let AppScreen::Download {
+                selection,
+                error,
+                job: None,
+                ..
+            } = &mut app.screen
+            {
+                *selection = Some(index);
+                error.clear();
+            }
+        }
         Target::Key(code) => return press(app, code),
         Target::Field(field) => {
             app.focus = field;
@@ -672,22 +704,70 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent, hits: &Hits) -> bool {
     false
 }
 
-fn handle_key(app: &mut App, key: KeyEvent) -> bool {
+fn handle_key(app: &mut App, mut key: KeyEvent) -> bool {
+    // Match physical shortcuts on a Russian keyboard, never in text fields.
+    if !app.editing_text
+        && matches!(app.screen, AppScreen::Configure | AppScreen::Options)
+        && let KeyCode::Char(c) = key.code
+        && let Some((_, latin)) = "йцукенгшщзфывапролдячсмить"
+            .chars()
+            .zip("qwertyuiopasdfghjklzxcvbnm".chars())
+            .find(|(ru, _)| *ru == c)
+    {
+        key.code = KeyCode::Char(latin);
+    }
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return true;
     }
 
     match &mut app.screen {
-        AppScreen::Download { url, job, error } => match key.code {
+        AppScreen::Download {
+            selection,
+            url,
+            job,
+            error,
+        } => match key.code {
+            KeyCode::Esc if job.is_some() => {
+                *job = None;
+                error.clear();
+            }
+            KeyCode::Esc | KeyCode::Tab if selection.is_none() && job.is_none() => {
+                *selection = Some(0);
+                error.clear();
+            }
             KeyCode::Esc => app.screen = AppScreen::Configure,
             _ if job.is_some() => {}
-            KeyCode::Enter => match Download::start(url.trim()) {
-                Ok(active) => {
-                    *job = Some(active);
-                    error.clear();
+            KeyCode::Tab => {
+                *selection = None;
+                error.clear();
+            }
+            KeyCode::Up | KeyCode::Down if selection.is_some() => {
+                let step = if key.code == KeyCode::Up {
+                    CATALOG.len() - 1
+                } else {
+                    1
+                };
+                *selection = Some((selection.unwrap_or_default() + step) % CATALOG.len());
+                error.clear();
+            }
+            KeyCode::Enter if selection.is_none() && !crate::download::official(url.trim()) => {
+                *error = app.ui.bad_link.into()
+            }
+            KeyCode::Enter if !crate::doctor::command_exists("aria2c") => {
+                *error = app.ui.need_aria.into()
+            }
+            KeyCode::Enter => {
+                let image = selection.map(|index| &CATALOG[index]);
+                let source = image.map_or(url.trim(), |i| i.url);
+                match Download::start(source, image) {
+                    Ok(active) => {
+                        *job = Some(active);
+                        error.clear();
+                    }
+                    Err(e) => *error = format!("{}: {e:#}", app.ui.failed_download),
                 }
-                Err(e) => *error = format!("{e:#}"),
-            },
+            }
+            _ if selection.is_some() => {}
             KeyCode::Char(c) => url.push(c),
             KeyCode::Backspace => {
                 url.pop();
@@ -704,12 +784,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             KeyCode::Esc | KeyCode::Enter => {
                 app.screen = AppScreen::Configure;
                 app.focus = FocusField::Device;
-                app.status_msg = format!(
-                    "{}  /  Scan: {}  Verify: {}",
-                    app.mode_label(),
-                    app.check_blocks,
-                    app.verify
-                );
+                app.status_msg = format!("{}  /  {}", app.mode_label(), app.checks_label());
             }
             _ => {}
         },
@@ -750,7 +825,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                 app.screen = AppScreen::Configure;
-                app.status_msg = "Flash cancelled.".to_string();
+                app.status_msg = app.ui.cancelled.into();
             }
             _ => {}
         },
@@ -816,8 +891,13 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
 
             match key.code {
                 KeyCode::Char('q') => return true,
+                KeyCode::Char('l') => {
+                    app.ui = app.ui.toggle();
+                    app.status_msg = app.ui.select.into();
+                }
                 KeyCode::Char('d') => {
                     app.screen = AppScreen::Download {
+                        selection: Some(0),
                         url: String::new(),
                         job: None,
                         error: String::new(),
@@ -1004,25 +1084,24 @@ fn button(frame: &mut Frame, hits: &mut Hits, area: Rect, label: &str, code: Key
 
 fn draw_ui(frame: &mut Frame, app: &mut App, hits: &mut Hits) {
     use Constraint::{Length, Min};
+    let ui = app.ui;
     let area = frame.area();
     if area.width < 72 || area.height < 20 {
-        frame.render_widget(
-            Paragraph::new("Resize to 72 x 20 or larger.").wrap(Wrap { trim: true }),
-            area,
-        );
+        frame.render_widget(Paragraph::new(ui.resize).wrap(Wrap { trim: true }), area);
         return;
     }
     let [head, body, status, actions] =
         Layout::vertical([Length(1), Min(16), Length(2), Length(1)]).areas(area);
-    let [brand, mode, quit] = Layout::horizontal([Min(30), Length(16), Length(10)]).areas(head);
+    let [brand, mode, language, quit] =
+        Layout::horizontal([Min(30), Length(12), Length(8), Length(10)]).areas(head);
     frame.render_widget(
-        Paragraph::new(" DILDOWS  /  Windows USB   x64 + ARM64").style(selected_style()),
+        Paragraph::new(" dildows  /  windows usb   x64 + arm64").style(selected_style()),
         brand,
     );
     let (badge, color) = if is_root() {
-        ("ROOT", Color::LightGreen)
+        ("root", Color::LightGreen)
     } else {
-        ("PREVIEW", Color::Yellow)
+        (ui.preview, Color::Yellow)
     };
     frame.render_widget(
         Paragraph::new(badge)
@@ -1031,67 +1110,129 @@ fn draw_ui(frame: &mut Frame, app: &mut App, hits: &mut Hits) {
         mode,
     );
     match &mut app.screen {
-        AppScreen::Download { url, job, error } => {
-            let [intro, link, progress] =
-                Layout::vertical([Length(5), Length(4), Min(3)]).areas(body);
-            frame.render_widget(Paragraph::new(" Microsoft ISO download\n\n 1. Visit https://www.microsoft.com/software-download/windows11\n 2. Choose edition and language, then copy the direct ISO link.\n 3. Paste it here. The ISO is saved in the current directory."), intro);
-            let display = url.split('?').next().unwrap_or_default();
-            frame.render_widget(
-                Paragraph::new(format!(
-                    "{display}{}",
-                    if url.contains('?') { "?..." } else { "_" }
-                ))
-                .wrap(Wrap { trim: false })
-                .block(panel(" HTTPS link / Del clears ", true)),
-                link,
-            );
-            let [start, back] = Layout::horizontal([Min(20), Length(20)]).areas(actions);
-            if let Some(active) = job {
+        AppScreen::Download {
+            selection,
+            url,
+            job,
+            error,
+        } => {
+            let [list, progress] = Layout::vertical([Length(11), Min(5)]).areas(body);
+            let [start, custom, back] =
+                Layout::horizontal([Min(18), Length(29), Length(18)]).areas(actions);
+            if let Some(selected) = selection {
+                let block = panel(ui.catalog, true);
+                let inner = block.inner(list);
+                frame.render_widget(block, list);
                 frame.render_widget(
-                    Paragraph::new(format!(" Downloaded {} ...", format_bytes(active.bytes())))
-                        .style(Style::default().fg(ACCENT)),
+                    Paragraph::new(ui.catalog_help).style(Style::default().fg(ACCENT)),
+                    inner,
+                );
+                for (index, image) in CATALOG.iter().enumerate() {
+                    let area = Rect::new(inner.x, inner.y + 1 + index as u16, inner.width, 1);
+                    let active = *selected == index;
+                    let line = format!(
+                        " {}  {:<34}  {}   {:>10}",
+                        if active { ">" } else { " " },
+                        image.title,
+                        image.language,
+                        format_bytes(image.size)
+                    );
+                    frame.render_widget(
+                        Paragraph::new(line).style(if active {
+                            selected_style()
+                        } else {
+                            Style::default()
+                        }),
+                        area,
+                    );
+                    if job.is_none() {
+                        hits.push((area, Target::Catalog(index)));
+                    }
+                }
+            } else {
+                let [intro, link] = Layout::vertical([Length(5), Min(3)]).areas(list);
+                frame.render_widget(Paragraph::new(ui.download_help), intro);
+                let display = url.split('?').next().unwrap_or_default();
+                frame.render_widget(
+                    Paragraph::new(format!(
+                        "{display}{}",
+                        if url.contains('?') { "?..." } else { "_" }
+                    ))
+                    .wrap(Wrap { trim: false })
+                    .block(panel(ui.url, true)),
+                    link,
+                );
+            }
+            if let Some(active) = job {
+                let bytes = active.bytes();
+                let elapsed = active.started.elapsed().as_secs_f64().max(0.1);
+                let speed = format_bytes((bytes as f64 / elapsed) as u64);
+                let [stats, bar] = Layout::vertical([Length(1), Length(3)]).areas(progress);
+                frame.render_widget(
+                    Paragraph::new(format!(
+                        " {}: {}  /  {speed}/s  /  {elapsed:.0}s",
+                        ui.downloading,
+                        format_bytes(bytes)
+                    )),
+                    stats,
+                );
+                if let Some(total) = active.total {
+                    let ratio = (bytes as f64 / total as f64).min(1.);
+                    frame.render_widget(
+                        Gauge::default()
+                            .block(panel(" aria2 ", true))
+                            .ratio(ratio)
+                            .gauge_style(Style::default().fg(ACCENT))
+                            .label(format!("~{:.1}%", ratio * 100.)),
+                        bar,
+                    );
+                }
+            } else {
+                let folder = std::env::current_dir().unwrap_or_default();
+                frame.render_widget(
+                    Paragraph::new(format!(" {}: {}", ui.save_here, folder.display()))
+                        .wrap(Wrap { trim: true }),
                     progress,
                 );
-            } else {
                 frame.render_widget(
                     Paragraph::new(error.as_str())
                         .wrap(Wrap { trim: true })
                         .style(Style::default().fg(Color::LightRed)),
-                    progress,
+                    status,
+                );
+                button(
+                    frame,
+                    hits,
+                    custom,
+                    &format!(
+                        "tab  {}",
+                        if selection.is_some() {
+                            ui.custom
+                        } else {
+                            ui.catalog.trim()
+                        }
+                    ),
+                    KeyCode::Tab,
+                    BAR,
                 );
                 button(
                     frame,
                     hits,
                     start,
-                    "Enter  Download",
+                    ui.start_download,
                     KeyCode::Enter,
                     ACCENT,
                 );
             }
-            button(frame, hits, back, "Esc  Cancel", KeyCode::Esc, BAR);
+            button(frame, hits, back, ui.cancel, KeyCode::Esc, BAR);
         }
         AppScreen::Options => {
             let [scan, verify, mode, index, info] =
                 Layout::vertical([Length(2), Length(2), Length(2), Length(2), Min(6)]).areas(body);
             for (rect, key, active, name) in [
-                (
-                    scan,
-                    'b',
-                    app.check_blocks,
-                    "B   Scan for unreadable blocks before erase",
-                ),
-                (
-                    verify,
-                    'v',
-                    app.verify,
-                    "V   Verify files after writing (SHA-256)",
-                ),
-                (
-                    mode,
-                    'w',
-                    app.portable,
-                    "W   Windows To Go / x64 UEFI (experimental)",
-                ),
+                (scan, 'b', app.check_blocks, ui.scan_toggle),
+                (verify, 'v', app.verify, ui.verify_toggle),
+                (mode, 'w', app.portable, ui.portable_toggle),
             ] {
                 button(
                     frame,
@@ -1105,23 +1246,19 @@ fn draw_ui(frame: &mut Frame, app: &mut App, hits: &mut Hits) {
             if app.portable {
                 let [prev, number, next] = Layout::horizontal([Length(18), Min(10), Length(18)])
                     .areas(Rect { height: 1, ..index });
-                button(frame, hits, prev, "-  Previous", KeyCode::Left, BAR);
-                button(frame, hits, next, "+  Next", KeyCode::Right, BAR);
+                button(frame, hits, prev, ui.previous, KeyCode::Left, BAR);
+                button(frame, hits, next, ui.next, KeyCode::Right, BAR);
                 frame.render_widget(
-                    Paragraph::new(format!("WIM / ESD index: {}", app.index))
+                    Paragraph::new(format!("{}: {}", ui.index, app.index))
                         .alignment(Alignment::Center),
                     number,
                 );
             }
-            frame.render_widget(Paragraph::new(" Scan reads the full device and stops on the first I/O error.\n Verification reads files again after flushing and remounting.\n\n Windows To Go applies one image to NTFS with a separate EFI\n partition. Requires a 32 GB+ drive, wimlib and BCD-SYS.\n Installer settings are not applied in this mode.").block(panel(" Write options ", false)), info);
-            button(
-                frame,
-                hits,
-                actions,
-                "Enter  Back to setup",
-                KeyCode::Enter,
-                ACCENT,
+            frame.render_widget(
+                Paragraph::new(ui.options_help).block(panel(ui.write_options, false)),
+                info,
             );
+            button(frame, hits, actions, ui.back, KeyCode::Enter, ACCENT);
         }
         AppScreen::Browse(browser) => {
             let [path, list, hint] = Layout::vertical([Length(1), Min(3), Length(1)]).areas(body);
@@ -1140,7 +1277,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, hits: &mut Hits) {
                     ListItem::new(format!("  {name}"))
                 }
             });
-            let block = panel(" Open Windows ISO ", true);
+            let block = panel(ui.choose, true);
             hits.push((block.inner(list), Target::Files));
             frame.render_stateful_widget(
                 List::new(items)
@@ -1151,17 +1288,12 @@ fn draw_ui(frame: &mut Frame, app: &mut App, hits: &mut Hits) {
                 &mut browser.state,
             );
             frame.render_widget(
-                Paragraph::new(
-                    browser
-                        .error
-                        .as_deref()
-                        .unwrap_or(" Click or Enter to open   /   Backspace: parent folder"),
-                ),
+                Paragraph::new(browser.error.as_deref().unwrap_or(ui.picker_help)),
                 hint,
             );
             let [up, cancel] = Layout::horizontal([Min(12), Length(18)]).areas(actions);
-            button(frame, hits, up, "Parent folder", KeyCode::Backspace, BAR);
-            button(frame, hits, cancel, "Esc  Cancel", KeyCode::Esc, ACCENT);
+            button(frame, hits, up, ui.parent, KeyCode::Backspace, BAR);
+            button(frame, hits, cancel, ui.cancel, KeyCode::Esc, ACCENT);
         }
         AppScreen::Confirm { summary } => {
             let width = body.width.saturating_sub(4).min(92);
@@ -1172,13 +1304,12 @@ fn draw_ui(frame: &mut Frame, app: &mut App, hits: &mut Hits) {
                 width,
                 height,
             );
-            let block =
-                panel(" Confirm erase ", true).border_style(Style::default().fg(Color::LightRed));
+            let block = panel(ui.confirm, true).border_style(Style::default().fg(Color::LightRed));
             let [warning, details, buttons] =
                 Layout::vertical([Length(2), Min(7), Length(1)]).areas(block.inner(popup));
             frame.render_widget(block, popup);
             frame.render_widget(
-                Paragraph::new(" ALL DATA ON THIS DRIVE WILL BE ERASED").style(
+                Paragraph::new(ui.warning).style(
                     Style::default()
                         .fg(Color::LightRed)
                         .add_modifier(Modifier::BOLD),
@@ -1201,11 +1332,11 @@ fn draw_ui(frame: &mut Frame, app: &mut App, hits: &mut Hits) {
                 frame,
                 hits,
                 erase,
-                "Y  Erase and write",
+                ui.erase,
                 KeyCode::Char('y'),
                 Color::LightRed,
             );
-            button(frame, hits, cancel, "Esc  Cancel", KeyCode::Esc, ACCENT);
+            button(frame, hits, cancel, ui.cancel, KeyCode::Esc, ACCENT);
         }
         AppScreen::Flashing => {
             draw_flashing(frame, body, app);
@@ -1214,19 +1345,11 @@ fn draw_ui(frame: &mut Frame, app: &mut App, hits: &mut Hits) {
                 .as_ref()
                 .is_some_and(|r| r.finished_msg.is_some() || r.error_msg.is_some())
             {
-                button(
-                    frame,
-                    hits,
-                    actions,
-                    "Enter  Back to setup",
-                    KeyCode::Enter,
-                    ACCENT,
-                );
-                button(frame, hits, quit, "Q  Quit", KeyCode::Char('q'), BAR);
+                button(frame, hits, actions, ui.back, KeyCode::Enter, ACCENT);
+                button(frame, hits, quit, ui.quit, KeyCode::Char('q'), BAR);
             } else {
                 frame.render_widget(
-                    Paragraph::new(" Keep the drive connected until writing finishes.")
-                        .style(Style::default().fg(Color::Yellow)),
+                    Paragraph::new(ui.keep).style(Style::default().fg(Color::Yellow)),
                     status,
                 );
             }
@@ -1241,41 +1364,49 @@ fn draw_ui(frame: &mut Frame, app: &mut App, hits: &mut Hits) {
             );
             if app.editing_text {
                 let [save, cancel] = Layout::horizontal([Min(10), Length(20)]).areas(actions);
-                button(frame, hits, save, "Enter  Apply", KeyCode::Enter, ACCENT);
-                button(frame, hits, cancel, "Esc  Cancel", KeyCode::Esc, BAR);
+                button(frame, hits, save, ui.apply, KeyCode::Enter, ACCENT);
+                button(frame, hits, cancel, ui.cancel, KeyCode::Esc, BAR);
             } else {
-                button(frame, hits, quit, "Q  Quit", KeyCode::Char('q'), BAR);
+                button(
+                    frame,
+                    hits,
+                    language,
+                    ui.language,
+                    KeyCode::Char('l'),
+                    ACCENT,
+                );
+                button(frame, hits, quit, ui.quit, KeyCode::Char('q'), BAR);
                 let [refresh, filter, options, download, start] =
                     Layout::horizontal([Length(12), Length(14), Min(12), Length(13), Length(20)])
                         .areas(actions);
-                button(frame, hits, refresh, "R  Refresh", KeyCode::Char('r'), BAR);
+                button(frame, hits, refresh, ui.refresh, KeyCode::Char('r'), BAR);
                 button(
                     frame,
                     hits,
                     filter,
                     if app.show_all_devices {
-                        "A  USB only"
+                        ui.usb_only
                     } else {
-                        "A  All disks"
+                        ui.all_disks
                     },
                     KeyCode::Char('a'),
                     ACCENT,
                 );
-                button(frame, hits, options, "P  Options", KeyCode::Char('p'), BAR);
+                button(frame, hits, options, ui.options, KeyCode::Char('p'), BAR);
                 button(
                     frame,
                     hits,
                     download,
-                    "D  Download",
+                    ui.download,
                     KeyCode::Char('d'),
                     ACCENT,
                 );
                 let focused = app.focus == FocusField::StartButton;
                 frame.render_widget(
                     Paragraph::new(if focused {
-                        "> Review & write <"
+                        format!("> {} <", ui.review)
                     } else {
-                        "Review & write"
+                        ui.review.to_owned()
                     })
                     .alignment(Alignment::Center)
                     .style(
@@ -1299,15 +1430,16 @@ fn draw_ui(frame: &mut Frame, app: &mut App, hits: &mut Hits) {
 fn draw_configure(frame: &mut Frame, area: Rect, app: &mut App, hits: &mut Hits) {
     use Constraint::{Length, Min, Percentage};
     use FocusField::*;
+    let ui = app.ui;
     let [left, right] = Layout::horizontal([Percentage(50), Percentage(50)]).areas(area);
     let [drives, source, info] = Layout::vertical([Percentage(36), Length(3), Min(7)]).areas(left);
     let [scheme, fs, label, options] =
         Layout::vertical([Length(3), Length(3), Length(3), Min(7)]).areas(right);
     let drive_box = panel(
         if app.show_all_devices {
-            " 01  All disks "
+            ui.disks
         } else {
-            " 01  USB drives "
+            ui.drives
         },
         app.focus == Device,
     );
@@ -1316,17 +1448,16 @@ fn draw_configure(frame: &mut Frame, area: Rect, app: &mut App, hits: &mut Hits)
     hits.push((inner, Target::Devices));
     if app.devices.is_empty() {
         frame.render_widget(
-            Paragraph::new(" No drives found.\n Connect a USB drive and refresh.")
-                .style(Style::default().fg(DIM)),
+            Paragraph::new(ui.empty).style(Style::default().fg(DIM)),
             inner,
         );
     } else {
         let items = app.devices.iter().map(|d| {
             if d.is_system_disk || d.read_only {
                 let reason = if d.is_system_disk {
-                    "SYSTEM"
+                    ui.system
                 } else {
-                    "READ ONLY"
+                    ui.readonly
                 };
                 ListItem::new(format!("[{reason}] {}", d.display_label()))
                     .style(Style::default().fg(Color::LightRed))
@@ -1357,8 +1488,8 @@ fn draw_configure(frame: &mut Frame, area: Rect, app: &mut App, hits: &mut Hits)
         Paragraph::new(text).scroll((0, offset as u16))
     };
     frame.render_widget(
-        input(&app.iso_path, IsoPath, "Enter ISO path", path.width - 2)
-            .block(panel(" 02  Windows ISO ", app.focus == IsoPath)),
+        input(&app.iso_path, IsoPath, ui.path, path.width - 2)
+            .block(panel(" 02  windows iso ", app.focus == IsoPath)),
         path,
     );
     hits.push((path, Target::Field(IsoPath)));
@@ -1366,7 +1497,7 @@ fn draw_configure(frame: &mut Frame, area: Rect, app: &mut App, hits: &mut Hits)
         frame,
         hits,
         Rect::new(browse.x, browse.y + 1, browse.width, 1),
-        "O  Browse",
+        ui.browse,
         KeyCode::Char('o'),
         BAR,
     );
@@ -1374,22 +1505,33 @@ fn draw_configure(frame: &mut Frame, area: Rect, app: &mut App, hits: &mut Hits)
         let mut lines = vec![
             Line::styled(
                 format!(
-                    " {}  /  {}  /  {} files",
-                    i.arch,
+                    " {} / {} / {}: {}",
+                    match i.arch {
+                        crate::types::TargetArch::X64 => "x64".into(),
+                        crate::types::TargetArch::Unknown => "?".into(),
+                        _ => i.arch.to_string().to_lowercase(),
+                    },
                     format_bytes(i.total_content_bytes),
+                    ui.files,
                     i.file_count
                 ),
                 Style::default().fg(Color::LightGreen),
             ),
             Line::from(format!(
-                " Suggested: {} / {}",
-                i.recommended_scheme, i.recommended_fs
+                " {}: {} / {}",
+                ui.suggested,
+                if i.recommended_scheme == PartitionScheme::Gpt {
+                    "gpt"
+                } else {
+                    "mbr"
+                },
+                ui.filesystem(i.recommended_fs)
             )),
             Line::from(format!(
-                " EFI: {}{}{}",
+                " efi: {}{}{}",
                 if i.has_bootx64 { "x64 " } else { "" },
-                if i.has_bootaa64 { "ARM64 " } else { "" },
-                if i.has_bootia32 { "IA32" } else { "" }
+                if i.has_bootaa64 { "arm64 " } else { "" },
+                if i.has_bootia32 { "ia32" } else { "" }
             )),
         ];
         if let Some(size) = i.install_wim_size {
@@ -1397,11 +1539,15 @@ fn draw_configure(frame: &mut Frame, area: Rect, app: &mut App, hits: &mut Hits)
         } else if let Some(size) = i.install_esd_size {
             lines.push(Line::from(format!(" install.esd: {}", format_bytes(size))));
         }
-        lines.extend(
-            i.warnings
-                .iter()
-                .map(|s| Line::styled(format!(" ! {s}"), Style::default().fg(Color::Yellow))),
-        );
+        lines.extend(i.warnings.iter().map(|s| {
+            let message = match s.as_str() {
+                iso::NO_SPLIT => ui.no_split,
+                iso::NO_EFI => ui.no_efi,
+                iso::ARM_GPT => ui.arm,
+                other => other,
+            };
+            Line::styled(format!(" ! {message}"), Style::default().fg(Color::Yellow))
+        }));
         lines
     } else if let Some(error) = &app.iso_error {
         vec![Line::styled(
@@ -1409,39 +1555,47 @@ fn draw_configure(frame: &mut Frame, area: Rect, app: &mut App, hits: &mut Hits)
             Style::default().fg(Color::LightRed),
         )]
     } else {
-        vec![Line::from(" Browse for an ISO or type its path.")]
+        vec![Line::from(ui.no_iso)]
     };
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .block(panel(" Image details ", false)),
+            .block(panel(ui.details, false)),
         info,
     );
     for (rect, title, value, field) in [
         (
             scheme,
-            " 03  Partition scheme ",
+            ui.scheme,
             if app.portable {
-                "GPT".into()
+                "gpt"
             } else {
-                app.scheme.label().to_string()
+                match app.scheme {
+                    SchemeChoice::Auto => ui.auto,
+                    SchemeChoice::Gpt => "gpt",
+                    SchemeChoice::Mbr => "mbr",
+                }
             },
             Scheme,
         ),
         (
             fs,
-            " File system ",
+            ui.fs,
             if app.portable {
-                "NTFS + EFI".into()
+                "ntfs + efi"
             } else {
-                app.fs_mode.to_string()
+                match app.fs_mode {
+                    crate::types::FsMode::Auto => ui.auto,
+                    crate::types::FsMode::Fat32 => ui.split,
+                    crate::types::FsMode::Ntfs => "ntfs + uefi:ntfs",
+                }
             },
             FsMode,
         ),
     ] {
         frame.render_widget(
             Paragraph::new(if app.portable {
-                value
+                value.to_owned()
             } else {
                 format!("<  {value}  >")
             })
@@ -1453,44 +1607,33 @@ fn draw_configure(frame: &mut Frame, area: Rect, app: &mut App, hits: &mut Hits)
             hits.push((rect, Target::Field(field)));
         }
     }
+    let label_title = format!(" {} ", ui.label);
     frame.render_widget(
-        input(&app.label, Label, "Volume label", label.width - 2)
-            .block(panel(" Volume label ", app.focus == Label)),
+        input(&app.label, Label, ui.label, label.width - 2)
+            .block(panel(&label_title, app.focus == Label)),
         label,
     );
     hits.push((label, Target::Field(Label)));
     if app.portable {
         frame.render_widget(
             Paragraph::new(format!(
-                " Windows To Go #{}\n x64 UEFI  /  experimental\n\n P  Change write options",
-                app.index
+                " windows to go #{}\n x64 uefi  /  {}\n\n {}",
+                app.index, ui.experimental, ui.options
             ))
-            .block(panel(" 04  Portable Windows ", true)),
+            .block(panel(ui.portable, true)),
             options,
         );
         hits.push((options, Target::Key(KeyCode::Char('p'))));
         return;
     }
     let tweaks = [
-        (
-            BypassHw,
-            app.tweaks.bypass_hw_checks,
-            "Skip hardware checks",
-        ),
-        (BypassNro, app.tweaks.bypass_nro, "Allow offline setup"),
-        (
-            DisableBitlocker,
-            app.tweaks.disable_bitlocker,
-            "Disable auto BitLocker",
-        ),
-        (
-            DisableTelemetry,
-            app.tweaks.disable_telemetry,
-            "Skip privacy questions",
-        ),
+        (BypassHw, app.tweaks.bypass_hw_checks, ui.hardware),
+        (BypassNro, app.tweaks.bypass_nro, ui.offline),
+        (DisableBitlocker, app.tweaks.disable_bitlocker, ui.bitlocker),
+        (DisableTelemetry, app.tweaks.disable_telemetry, ui.privacy),
     ];
     let block = panel(
-        " 04  Windows setup ",
+        ui.setup,
         app.focus == LocalUser || tweaks.iter().any(|t| t.0 == app.focus),
     );
     let rows = block.inner(options);
@@ -1520,15 +1663,16 @@ fn draw_configure(frame: &mut Frame, area: Rect, app: &mut App, hits: &mut Hits)
     } else {
         Style::default()
     };
-    frame.render_widget(Paragraph::new(" Local admin: ").style(style), caption);
+    frame.render_widget(Paragraph::new(ui.admin).style(style), caption);
     frame.render_widget(
-        input(&app.local_user_buf, LocalUser, "Not set", value.width).style(style),
+        input(&app.local_user_buf, LocalUser, ui.unset, value.width).style(style),
         value,
     );
     hits.push((user, Target::Field(LocalUser)));
 }
 
 fn draw_flashing(frame: &mut Frame, area: Rect, app: &App) {
+    let ui = app.ui;
     let Some(rt) = &app.flash_rt else {
         return;
     };
@@ -1552,31 +1696,27 @@ fn draw_flashing(frame: &mut Frame, area: Rect, app: &App) {
         0.0
     };
 
-    let status_line = if let Some(ref ok) = rt.finished_msg {
+    let phase = ui.phase(rt.phase);
+    let status_line = if rt.finished_msg.is_some() {
         Line::from(Span::styled(
-            format!("DONE: {ok}  (Safe to unplug USB!)"),
+            ui.done,
             Style::default()
                 .fg(Color::Green)
                 .add_modifier(Modifier::BOLD),
         ))
     } else if let Some(ref err) = rt.error_msg {
         Line::from(Span::styled(
-            format!("FAILED: {err}"),
+            format!("{}: {err}", ui.error),
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         ))
     } else if rt.phase == FlashPhase::SyncBuffers {
         Line::from(Span::styled(
-            format!(
-                "Phase: {} | Kernel dirty/writeback cache: {}",
-                rt.phase,
-                format_bytes(rt.dirty_bytes)
-            ),
+            format!("{phase} | {}: {}", ui.pending, format_bytes(rt.dirty_bytes)),
             Style::default().fg(Color::Yellow),
         ))
     } else {
         Line::from(format!(
-            "Phase: {} | Current: {}",
-            rt.phase,
+            "{phase} | {}",
             if rt.current_file.is_empty() {
                 "..."
             } else {
@@ -1588,12 +1728,12 @@ fn draw_flashing(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(
         Paragraph::new(status_line)
             .wrap(Wrap { trim: true })
-            .block(Block::default().borders(Borders::ALL).title(" Status ")),
+            .block(Block::default().borders(Borders::ALL).title(ui.status)),
         chunks[0],
     );
 
     let gauge_label = if rt.total_bytes == 0 {
-        format!("{}   /   {:.0}s", rt.phase, elapsed)
+        format!("{phase}   /   {elapsed:.0}s")
     } else {
         format!(
             "{:.1}%  ({} / {}  @ {}/s)",
@@ -1604,7 +1744,7 @@ fn draw_flashing(frame: &mut Frame, area: Rect, app: &App) {
         )
     };
     let gauge = Gauge::default()
-        .block(Block::default().borders(Borders::ALL).title(" Progress "))
+        .block(Block::default().borders(Borders::ALL).title(ui.progress))
         .gauge_style(
             Style::default()
                 .fg(if rt.error_msg.is_some() {
@@ -1629,7 +1769,7 @@ fn draw_flashing(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(
         Paragraph::new(log_lines)
             .wrap(Wrap { trim: false })
-            .block(Block::default().borders(Borders::ALL).title(" Live Log ")),
+            .block(Block::default().borders(Borders::ALL).title(ui.log)),
         chunks[2],
     );
 }
@@ -1667,6 +1807,64 @@ mod tests {
     }
 
     #[test]
+    fn catalog_selection_and_manual_link_do_not_start_a_download() {
+        let mut app = App::empty();
+        press(&mut app, KeyCode::Char('d'));
+        let hits = render(&mut app, 72, 20);
+        click(&mut app, &hits, 16, 9);
+        assert!(matches!(
+            app.screen,
+            AppScreen::Download {
+                selection: Some(6),
+                job: None,
+                ..
+            }
+        ));
+        press(&mut app, KeyCode::Down);
+        assert!(matches!(
+            app.screen,
+            AppScreen::Download {
+                selection: Some(7),
+                ..
+            }
+        ));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(&app.screen, AppScreen::Download { selection: None, job: None, error, .. } if error == app.ui.bad_link)
+        );
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(
+            app.screen,
+            AppScreen::Download {
+                selection: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn language_switch_keeps_paths_and_text_input_intact() {
+        let mut app = App::empty();
+        app.ui = &locale::EN;
+        app.iso_path = "/Data/Win11.ISO".into();
+        let hits = render(&mut app, 72, 20);
+        click(&mut app, &hits, 57, 0);
+        assert_eq!(app.ui.quit, "q  выход");
+        assert_eq!(app.iso_path, "/Data/Win11.ISO");
+        app.focus = FocusField::LocalUser;
+        press(&mut app, KeyCode::Enter);
+        for c in "ДимаL".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('д'));
+        assert_eq!(app.ui.quit, "q  quit");
+        assert_eq!(app.local_user_buf, "ДимаL");
+    }
+
+    #[test]
     fn portable_options_do_not_mutate_installer_settings() {
         let mut app = App::empty();
         press(&mut app, KeyCode::Char('p'));
@@ -1698,10 +1896,10 @@ mod tests {
         assert!(!app.tweaks.bypass_hw_checks);
         click(&mut app, &hits, 50, 8);
         press(&mut app, KeyCode::Char('!'));
-        assert_eq!(app.label, "WIN_INSTALL!");
+        assert_eq!(app.label, "win_install!");
         let editing = render(&mut app, 80, 24);
         click(&mut app, &editing, 75, 23);
-        assert_eq!(app.label, "WIN_INSTALL");
+        assert_eq!(app.label, "win_install");
         assert!(!app.editing_text);
     }
 

@@ -10,6 +10,10 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 
+pub(crate) const NO_SPLIT: &str = "install.wim exceeds 4 GiB and `wimsplit` is not installed; falling back to NTFS + UEFI:NTFS (install `wimtools` for Secure Boot FAT32 splitting).";
+pub(crate) const NO_EFI: &str = "No EFI bootloader found under efi/boot/ (older Windows 7/8 ISO? Will attempt to extract bootmgfw.efi from install.wim).";
+pub(crate) const ARM_GPT: &str = "ARM64 Windows ISO detected: GPT partition scheme is strongly recommended (ARM64 devices require UEFI).";
+
 /// Parse a Windows PE executable header (EFI binary or setup.exe) to identify target CPU architecture.
 pub fn detect_pe_arch(bytes: &[u8]) -> Option<TargetArch> {
     if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
@@ -38,12 +42,16 @@ pub fn detect_pe_arch_from_file(path: &Path) -> Option<TargetArch> {
     detect_pe_arch(&buf[..n])
 }
 
+fn seven_zip() -> Option<Command> {
+    ["7z", "7zz"]
+        .into_iter()
+        .find(|name| command_exists(name))
+        .map(|name| Command::new(resolve_command(name)))
+}
+
 /// Extract a single small file's bytes from an ISO using `7z` to inspect its PE header without mounting.
 fn read_iso_file_header_via_7z(iso_path: &Path, inner_path: &str) -> Option<Vec<u8>> {
-    if !command_exists("7z") {
-        return None;
-    }
-    let output = Command::new(resolve_command("7z"))
+    let output = seven_zip()?
         .args(["e", "-so", "-bd"])
         .arg(iso_path)
         .arg(inner_path)
@@ -58,8 +66,8 @@ fn read_iso_file_header_via_7z(iso_path: &Path, inner_path: &str) -> Option<Vec<
 
 /// List all files inside a Windows ISO/UDF image without requiring root privileges.
 fn list_iso_entries(iso_path: &Path) -> Result<Vec<IsoEntry>> {
-    if command_exists("7z") {
-        return list_iso_entries_7z(iso_path);
+    if let Some(command) = seven_zip() {
+        return list_iso_entries_7z(command, iso_path);
     }
     if command_exists("bsdtar") {
         return list_iso_entries_bsdtar(iso_path);
@@ -67,8 +75,8 @@ fn list_iso_entries(iso_path: &Path) -> Result<Vec<IsoEntry>> {
     bail!("Neither `7z` (package: 7zip) nor `bsdtar` (package: libarchive-tools) is installed to inspect ISO files.")
 }
 
-fn list_iso_entries_7z(iso_path: &Path) -> Result<Vec<IsoEntry>> {
-    let output = Command::new(resolve_command("7z"))
+fn list_iso_entries_7z(mut command: Command, iso_path: &Path) -> Result<Vec<IsoEntry>> {
+    let output = command
         .args(["l", "-slt", "-ba"])
         .arg(iso_path)
         .output()
@@ -295,22 +303,16 @@ pub fn inspect_iso(iso_path: &Path) -> Result<IsoInfo> {
         ResolvedFsMode::Fat32WimSplit
     } else {
         if only_install_wim_oversized && !has_wimsplit {
-            warnings.push(
-                "install.wim exceeds 4 GiB and `wimsplit` is not installed; falling back to NTFS + UEFI:NTFS (install `wimtools` for Secure Boot FAT32 splitting).".to_string(),
-            );
+            warnings.push(NO_SPLIT.into());
         }
         ResolvedFsMode::NtfsUefiNtfs
     };
 
     if !has_bootx64 && !has_bootaa64 && !has_bootia32 {
-        warnings.push(
-            "No EFI bootloader found under efi/boot/ (older Windows 7/8 ISO? Will attempt to extract bootmgfw.efi from install.wim).".to_string(),
-        );
+        warnings.push(NO_EFI.into());
     }
     if arch.includes_arm64() {
-        warnings.push(
-            "ARM64 Windows ISO detected: GPT partition scheme is strongly recommended (ARM64 devices require UEFI).".to_string(),
-        );
+        warnings.push(ARM_GPT.into());
     }
 
     Ok(IsoInfo {
@@ -432,8 +434,8 @@ impl IsoSource {
         }
 
         // Fallback: extract via 7z or bsdtar (works in containers without loop devices / udf.ko)
-        if command_exists("7z") {
-            let status = Command::new(resolve_command("7z"))
+        if let Some(mut command) = seven_zip() {
+            let status = command
                 .args(["x", "-y", "-bd"])
                 .arg(format!("-o{}", dir.path().display()))
                 .arg(iso_path)

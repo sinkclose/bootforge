@@ -2,6 +2,23 @@
 
 ## Usage
 
+### Linux packages
+
+The release workflow builds these formats for `x86_64` and `aarch64`:
+
+| Distribution family | Artifact |
+| --- | --- |
+| Debian, Ubuntu, Mint, Pop!_OS | `.deb` (`amd64` or `arm64`) |
+| Fedora, RHEL derivatives, openSUSE | `.rpm` |
+| Arch Linux, Manjaro, EndeavourOS | `.pkg.tar.zst` |
+| Alpine Linux | `.apk` |
+| Other Linux distributions | static musl binary or `.tar.gz` |
+
+Check the release `SHA256SUMS.txt` before installation. These are standalone
+packages, not signed distro repositories. Repository availability of codecs,
+NTFS and WIM tools varies; run `dildows-deployer doctor` after installation.
+Use the static archive if a dependency is missing from your distribution.
+
 ### Build
 
 ```bash
@@ -12,7 +29,11 @@ cargo build --release
 cargo build --release --target x86_64-unknown-linux-gnu
 ```
 
-Required runtime tools: `util-linux` (`lsblk`, `sfdisk`, `wipefs`, `mount`, `umount`, `blockdev`), `dosfstools`, `ntfs-3g`, `wimtools` (for >4 GiB `install.wim` FAT32 splitting), `7zip` or `libarchive-tools`.
+Required runtime tools: `util-linux` (`lsblk`, `sfdisk`, `wipefs`, `mount`, `umount`, `blockdev`), `dosfstools`, `ntfs-3g`, `wimtools` (for >4 GiB `install.wim` FAT32 splitting), `7zip` (`7z` or `7zz` for Windows UDF images).
+
+To package a local build, install nFPM 2.49.2 and `envsubst`, build the matching
+`*-unknown-linux-musl` release target, then run
+`bash .github/package.sh x86_64 v0.1.0 target/dist` (or use `aarch64`).
 
 ### Interactive TUI
 
@@ -20,6 +41,12 @@ Required runtime tools: `util-linux` (`lsblk`, `sfdisk`, `wipefs`, `mount`, `umo
 sudo dildows-deployer
 sudo dildows-deployer tui --iso /path/to/Windows.iso
 ```
+
+Press `l` or click the language indicator to switch between English and Russian
+without resetting the form. The TUI uses the first nonempty value of
+`DILDOWS_LANG`, `LC_ALL`, `LC_MESSAGES`, `LANG`, defaulting to English.
+For example: `sudo DILDOWS_LANG=ru dildows-deployer tui`.
+Paths, device names, typed values and diagnostic output retain their original case.
 
 Use a mouse-capable terminal (72 x 20 or larger) or navigate with `Tab` / `Shift+Tab`.
 Click a drive, setting or checkbox. Scroll over the drive list or ISO field to cycle choices.
@@ -33,15 +60,20 @@ before clicking **Erase and write** or pressing `Y`. `Esc` cancels.
 experimental Windows To Go (`W`). Use `+` / `-` to select the WIM/ESD image index.
 All three features are off by default.
 
-**D — Download** accepts a direct HTTPS ISO link from Microsoft's
+**D — ISO catalog** lists official Microsoft x64 evaluation images: Windows 10
+and 11 Enterprise (including LTSC) in English and Windows Server 2022/2025 in
+English and Russian. These are time-limited evaluation editions, not Home or Pro.
+Click a row or use the arrow keys / mouse wheel, then press `Enter` to download.
+For other editions, press `Tab` or paste a direct Microsoft HTTPS ISO link from
 [Windows 11 x64](https://www.microsoft.com/software-download/windows11) or
-[Windows 11 ARM64](https://www.microsoft.com/software-download/windows11arm64)
-download page. Select a language on the site, copy the final download link, paste
-it into the TUI and press `Enter`. Requires `curl`. The downloader does not follow
-redirects. `Esc` cancels and removes the partial file. The resulting `Windows-*.iso`
-is saved in the current directory and selected after inspection. Run the TUI without
-sudo to download as your own user. Inspection is not a signature check; compare
-the ISO's SHA-256 with the value published by Microsoft.
+[Windows 11 ARM64](https://www.microsoft.com/software-download/windows11arm64).
+
+Install `aria2` (`aria2c`) for segmented downloads with up to eight connections.
+Progress is estimated from allocated disk blocks. `Esc` cancels and removes
+partial files. The downloader checks the catalog size and inspects the ISO before
+saving it in the current directory and selecting it. Existing files are never
+overwritten. Run without sudo to download as your own user. Inspection is not a
+signature check; compare the SHA-256 with the value published by Microsoft.
 
 ### Windows To Go (experimental)
 

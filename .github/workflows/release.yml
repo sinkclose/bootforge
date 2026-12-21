@@ -56,12 +56,18 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: ${{ matrix.linker }}
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package artifacts
+      - name: Install nFPM
         run: |
-          mkdir -p dist
-          BIN="target/${{ matrix.target }}/release/dildows-deployer"
-          cp "$BIN" "dist/dildows-deployer-linux-${{ matrix.arch }}"
-          tar -C "target/${{ matrix.target }}/release" -czf "dist/dildows-deployer-linux-${{ matrix.arch }}.tar.gz" dildows-deployer
+          cd "$RUNNER_TEMP"
+          curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_x86_64.tar.gz -o nfpm.tar.gz
+          echo '494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15  nfpm.tar.gz' | sha256sum -c -
+          tar -xzf nfpm.tar.gz nfpm
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Package Linux binaries, deb, rpm, Arch and Alpine
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: bash .github/package.sh "${{ matrix.arch }}" "$TAG"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -90,8 +96,8 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else

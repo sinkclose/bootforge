@@ -27,7 +27,7 @@ impl DoctorReport {
 
     pub fn all_required_ok(&self) -> bool {
         let base_ok = self.tools.iter().filter(|t| t.required).all(|t| t.found);
-        let iso_tool_ok = self.has_tool("7z") || self.has_tool("bsdtar");
+        let iso_tool_ok = self.has_tool("7z") || self.has_tool("7zz") || self.has_tool("bsdtar");
         base_ok && iso_tool_ok
     }
 }
@@ -68,7 +68,7 @@ pub fn is_root() -> bool {
 pub fn run_doctor() -> DoctorReport {
     let specs: &[(&str, bool, &str, &str)] = &[
         ("lsblk", true, "USB/disk discovery", "util-linux"),
-        ("curl", false, "Download Microsoft ISO", "curl"),
+        ("aria2c", false, "Download Microsoft ISO", "aria2"),
         ("wimlib-imagex", false, "Apply Windows To Go images", "wimtools"),
         ("bcd-sys", false, "Windows To Go boot files", "BCD-SYS"),
         ("sfdisk", true, "GPT/MBR partitioning", "fdisk / util-linux"),
@@ -95,10 +95,11 @@ pub fn run_doctor() -> DoctorReport {
             "Non-root UDF/ISO inspection & extraction fallback",
             "7zip / p7zip-full",
         ),
+        ("7zz", false, "Standalone UDF/ISO support", "7zip"),
         (
             "bsdtar",
             false,
-            "Alternative UDF/ISO extraction fallback",
+            "ISO fallback (limited UDF support)",
             "libarchive-tools",
         ),
         ("udevadm", false, "Waiting for kernel partition nodes", "udev"),
