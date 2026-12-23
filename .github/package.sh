@@ -10,14 +10,14 @@ case "$arch" in
   *) echo "unsupported architecture: $arch" >&2; exit 1 ;;
 esac
 export PACKAGE_VERSION="${version#v}"
-export BINARY="target/$arch-unknown-linux-musl/release/dildows-deployer"
+export BINARY="target/$arch-unknown-linux-musl/release/bootforge"
 test -x "$BINARY"
 config="target/nfpm-$arch.yaml"
 envsubst '$BINARY' < nfpm.yaml > "$config"
 mkdir -p "$out"
-base="$out/dildows-deployer-linux-$arch"
+base="$out/bootforge-linux-$arch"
 cp "$BINARY" "$base"
-tar -C "$(dirname "$BINARY")" -czf "$base.tar.gz" dildows-deployer
+tar -C "$(dirname "$BINARY")" -czf "$base.tar.gz" bootforge
 for format in deb rpm archlinux apk; do
   nfpm package --config "$config" --packager "$format" --target "$out/"
 done

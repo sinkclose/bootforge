@@ -170,7 +170,7 @@ pub fn cmd_inspect(iso_path: &Path) -> Result<()> {
         println!("{}", "-".repeat(64));
         println!("Mode:              Linux extract (copy files + install bootloader)");
         println!(
-            "Flash:             dildows-deployer flash {} /dev/sdX [--extract] [--fs fat32|ext4]",
+            "Flash:             bootforge flash {} /dev/sdX [--extract] [--fs fat32|ext4]",
             iso_path.display()
         );
         return Ok(());
@@ -271,7 +271,7 @@ pub fn cmd_inspect(iso_path: &Path) -> Result<()> {
 pub fn cmd_doctor() -> Result<()> {
     let report = run_doctor();
 
-    println!("Dildows Deployer — System Doctor");
+    println!("Bootforge — System Doctor");
     println!("{}", "=".repeat(68));
     println!("Host Architecture:  {}", report.host_arch);
     println!(

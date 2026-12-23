@@ -106,7 +106,7 @@ messages! {
     no_drive: "choose a drive first. press r to refresh", "сначала выбери диск. r — обновить список";
     protected: "protected system drive", "системный диск защищён";
     missing: "iso not found", "образ не найден";
-    root: "to write, run sudo dildows-deployer", "для записи запусти sudo dildows-deployer";
+    root: "to write, run sudo bootforge", "для записи запусти sudo bootforge";
     cannot_write: "can't start", "запись невозможна";
     cancelled: "write cancelled", "запись отменена";
     keep: " keep the drive connected until writing finishes", " не отключай диск до конца записи";
@@ -137,7 +137,7 @@ messages! {
 }
 
 pub fn detect() -> &'static Text {
-    let locale = ["DILDOWS_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]
+    let locale = ["BOOTFORGE_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
         .filter_map(|key| std::env::var(key).ok())
         .find(|value| !value.is_empty())

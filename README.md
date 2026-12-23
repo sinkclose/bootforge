@@ -1,4 +1,4 @@
-# dildows-deployer
+# bootforge
 
 ## Usage
 
@@ -16,7 +16,7 @@ The release workflow builds these formats for `x86_64` and `aarch64`:
 
 Check the release `SHA256SUMS.txt` before installation. These are standalone
 packages, not signed distro repositories. Repository availability of codecs,
-NTFS and WIM tools varies; run `dildows-deployer doctor` after installation.
+NTFS and WIM tools varies; run `bootforge doctor` after installation.
 Use the static archive if a dependency is missing from your distribution.
 
 ### Build
@@ -29,23 +29,27 @@ cargo build --release
 cargo build --release --target x86_64-unknown-linux-gnu
 ```
 
-Required runtime tools: `util-linux` (`lsblk`, `sfdisk`, `wipefs`, `mount`, `umount`, `blockdev`), `dosfstools`, `ntfs-3g`, `wimtools` (for >4 GiB `install.wim` FAT32 splitting), `7zip` (`7z` or `7zz` for Windows UDF images). Linux extract mode additionally uses `e2fsprogs` (`mkfs.ext4`) for `--fs ext4`, `syslinux` for Legacy BIOS on FAT32, and `extlinux` for Legacy BIOS on ext4; `dildows-deployer doctor` reports their availability.
+Required runtime tools: `util-linux` (`lsblk`, `sfdisk`, `wipefs`, `mount`, `umount`, `blockdev`), `dosfstools`, `ntfs-3g`, `wimtools` (for >4 GiB `install.wim` FAT32 splitting), `7zip` (`7z` or `7zz` for Windows UDF images). Linux extract mode additionally uses `e2fsprogs` (`mkfs.ext4`) for `--fs ext4`, `syslinux` for Legacy BIOS on FAT32, and `extlinux` for Legacy BIOS on ext4; `bootforge doctor` reports their availability.
 
 To package a local build, install nFPM 2.49.2 and `envsubst`, build the matching
 `*-unknown-linux-musl` release target, then run
 `bash .github/package.sh x86_64 v1.1.0 target/dist` (or use `aarch64`).
 
+Every branch push builds all release packages as nightly artifacts and updates
+the rolling `nightly` prerelease. Pushing a `v*` tag, or running the workflow
+manually with a `tag` input, publishes a normal GitHub release instead.
+
 ### Interactive TUI
 
 ```bash
-sudo dildows-deployer
-sudo dildows-deployer tui --iso /path/to/Windows.iso
+sudo bootforge
+sudo bootforge tui --iso /path/to/Windows.iso
 ```
 
 Press `l` or click the language indicator to switch between English and Russian
 without resetting the form. The TUI uses the first nonempty value of
-`DILDOWS_LANG`, `LC_ALL`, `LC_MESSAGES`, `LANG`, defaulting to English.
-For example: `sudo DILDOWS_LANG=ru dildows-deployer tui`.
+`BOOTFORGE_LANG`, `LC_ALL`, `LC_MESSAGES`, `LANG`, defaulting to English.
+For example: `sudo BOOTFORGE_LANG=ru bootforge tui`.
 Paths, device names, typed values and diagnostic output retain their original case.
 
 Use a mouse-capable terminal (72 x 20 or larger) or navigate with `Tab` / `Shift+Tab`.
@@ -90,16 +94,16 @@ Linux/BSD ISOs support two modes:
 
 ```bash
 # Hybrid Linux ISO -> raw/DD byte-for-byte (auto-detected)
-sudo dildows-deployer flash /path/to/ubuntu.iso /dev/sdX
+sudo bootforge flash /path/to/ubuntu.iso /dev/sdX
 
 # Force extract mode for a hybrid ISO
-sudo dildows-deployer flash /path/to/ubuntu.iso /dev/sdX --extract
+sudo bootforge flash /path/to/ubuntu.iso /dev/sdX --extract
 
 # Raw disk image -> raw/DD byte-for-byte
-sudo dildows-deployer flash /path/to/raspios.img /dev/sdX
+sudo bootforge flash /path/to/raspios.img /dev/sdX
 
 # Force raw/DD for another hybrid image
-sudo dildows-deployer flash /path/to/image.iso /dev/sdX --raw --verify
+sudo bootforge flash /path/to/image.iso /dev/sdX --raw --verify
 ```
 
 #### Linux extract mode
@@ -149,7 +153,7 @@ Use `wimlib-imagex info /path/to/sources/install.wim` on a mounted ISO to identi
 the edition index (or use `install.esd`). Check the plan with `--dry-run` first:
 
 ```bash
-dildows-deployer flash /path/to/Windows.iso /dev/sdX --windows-to-go 1 --dry-run
+bootforge flash /path/to/Windows.iso /dev/sdX --windows-to-go 1 --dry-run
 ```
 
 This is an experimental portable deployment, not a guarantee of boot support
@@ -160,49 +164,49 @@ to keep internal drives offline. Do not assume the host's drives will be hidden.
 
 ```bash
 # Check system tools and kernel filesystem drivers
-dildows-deployer doctor
+bootforge doctor
 
 # List USB / removable drives
-dildows-deployer list
-dildows-deployer list --all
+bootforge list
+bootforge list --all
 
 # Inspect a Windows ISO (arch x64/ARM64, bootloaders, install.wim/esd size)
 # or a hybrid ISO / raw disk image (MBR/GPT, ISO9660, El Torito)
-dildows-deployer inspect /path/to/Windows.iso
-dildows-deployer inspect /path/to/ubuntu.iso
+bootforge inspect /path/to/Windows.iso
+bootforge inspect /path/to/ubuntu.iso
 
 # Flash (auto: FAT32 + WIM split for Secure Boot, or NTFS + UEFI:NTFS)
-sudo dildows-deployer flash /path/to/Windows.iso /dev/sdX
+sudo bootforge flash /path/to/Windows.iso /dev/sdX
 
 # Hybrid Linux ISO or raw disk image (auto-detected, raw/DD byte-for-byte)
-sudo dildows-deployer flash /path/to/ubuntu.iso /dev/sdX
-sudo dildows-deployer flash /path/to/raspios.img /dev/sdX
+sudo bootforge flash /path/to/ubuntu.iso /dev/sdX
+sudo bootforge flash /path/to/raspios.img /dev/sdX
 
 # Force raw/DD mode for another hybrid image
-sudo dildows-deployer flash /path/to/image.iso /dev/sdX --raw
+sudo bootforge flash /path/to/image.iso /dev/sdX --raw
 
 # Force Linux extract mode (copy files + install bootloader) on FAT32 or ext4
-sudo dildows-deployer flash /path/to/ubuntu.iso /dev/sdX --extract
-sudo dildows-deployer flash /path/to/ubuntu.iso /dev/sdX --extract --fs ext4 --verify
+sudo bootforge flash /path/to/ubuntu.iso /dev/sdX --extract
+sudo bootforge flash /path/to/ubuntu.iso /dev/sdX --extract --fs ext4 --verify
 
 # Flash with Windows 11 bypasses (TPM/SecureBoot/RAM/CPU + BypassNRO)
-sudo dildows-deployer flash /path/to/Win11_ARM64.iso /dev/sdX \
+sudo bootforge flash /path/to/Win11_ARM64.iso /dev/sdX \
   --bypass-win11 \
   --disable-bitlocker \
   --disable-telemetry \
   --local-user Admin
 
 # Flash using NTFS + embedded UEFI:NTFS (no WIM split, x64 & ARM64 UEFI)
-sudo dildows-deployer flash /path/to/Win11_x64.iso /dev/sdX --fs ntfs --bypass-win11
+sudo bootforge flash /path/to/Win11_x64.iso /dev/sdX --fs ntfs --bypass-win11
 
 # Flash with custom drivers copied into $WinPEDriver$ (e.g. ARM64 / NVMe / Wi-Fi)
-sudo dildows-deployer flash /path/to/Win11_ARM64.iso /dev/sdX --drivers ./drivers
+sudo bootforge flash /path/to/Win11_ARM64.iso /dev/sdX --drivers ./drivers
 
 # MBR + Legacy BIOS (x64 only; requires ms-sys or grub-pc-bin)
-sudo dildows-deployer flash /path/to/Win10_x64.iso /dev/sdX --scheme mbr --legacy-bios
+sudo bootforge flash /path/to/Win10_x64.iso /dev/sdX --scheme mbr --legacy-bios
 
 # Dry run (validate ISO & device without writing)
-dildows-deployer flash /path/to/Windows.iso /dev/sdX --dry-run
+bootforge flash /path/to/Windows.iso /dev/sdX --dry-run
 ```
 
 ### Flash Flags

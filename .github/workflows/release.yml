@@ -1,14 +1,16 @@
-name: Release
+name: "Build, Nightly & Release"
 
 on:
   push:
+    branches:
+      - "**"
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0)"
-        required: true
+        description: "Release tag (e.g. v1.1.0); leave empty to build a nightly"
+        required: false
         type: string
 
 permissions:
@@ -18,8 +20,47 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: Prepare build metadata
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.meta.outputs.mode }}
+      version_tag: ${{ steps.meta.outputs.version_tag }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version and build mode
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
+            mode=release
+            version_tag="$INPUT_TAG"
+            release_tag="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            mode=release
+            version_tag="$REF_NAME"
+            release_tag="$REF_NAME"
+          else
+            mode=nightly
+            version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)"
+            version_tag="v${version}-nightly.${GITHUB_RUN_NUMBER}"
+            release_tag="nightly"
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "version_tag=$version_tag" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "Build mode: $mode | package version: $version_tag | release tag: $release_tag"
+
   build:
     name: Build ${{ matrix.arch }}
+    needs: prepare
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -66,7 +107,7 @@ jobs:
 
       - name: Package Linux binaries, deb, rpm, Arch and Alpine
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ needs.prepare.outputs.version_tag }}
         run: bash .github/package.sh "${{ matrix.arch }}" "$TAG"
 
       - name: Upload artifacts
@@ -75,10 +116,51 @@ jobs:
           name: dist-${{ matrix.arch }}
           path: dist/*
 
+  nightly:
+    name: Publish nightly build
+    needs: [prepare, build]
+    if: needs.prepare.outputs.mode == 'nightly'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: nightly-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Update rolling nightly prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.release_tag }}
+          VERSION_TAG: ${{ needs.prepare.outputs.version_tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete "$TAG" --yes --cleanup-tag
+          fi
+          gh release create "$TAG" dist/* \
+            --title "Nightly build (${VERSION_TAG#v})" \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --notes "Automated nightly build from commit $GITHUB_SHA on $GITHUB_REF_NAME. Replaced on every build."
+
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [prepare, build]
+    if: needs.prepare.outputs.mode == 'release'
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-${{ needs.prepare.outputs.release_tag }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
 
@@ -96,12 +178,13 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG: ${{ needs.prepare.outputs.release_tag }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* \
               --title "$TAG" \
+              --target "$GITHUB_SHA" \
               --generate-notes
           fi

@@ -1,11 +1,11 @@
-use dildows_deployer::device::{partition_path, validate_target_device};
-use dildows_deployer::doctor::is_root;
-use dildows_deployer::extract::{ExtractFs, flash_linux_usb};
-use dildows_deployer::flasher::flash_windows_usb;
-use dildows_deployer::iso::inspect_iso;
-use dildows_deployer::partition::{MountGuard, UEFI_NTFS_IMG};
-use dildows_deployer::raw::{RawKind, flash_raw_image};
-use dildows_deployer::types::{
+use bootforge::device::{partition_path, validate_target_device};
+use bootforge::doctor::is_root;
+use bootforge::extract::{ExtractFs, flash_linux_usb};
+use bootforge::flasher::flash_windows_usb;
+use bootforge::iso::inspect_iso;
+use bootforge::partition::{MountGuard, UEFI_NTFS_IMG};
+use bootforge::raw::{RawKind, flash_raw_image};
+use bootforge::types::{
     FlashConfig, FsMode, PartitionScheme, ResolvedFsMode, TargetArch, Win11Tweaks,
 };
 use std::fs::{self, File};
@@ -622,7 +622,7 @@ fn test_e2e_cli_extract_dispatch_and_flags() {
 
     let tmp = TempDir::new().unwrap();
     let iso = build_synthetic_linux_iso(tmp.path());
-    let bin = env!("CARGO_BIN_EXE_dildows-deployer");
+    let bin = env!("CARGO_BIN_EXE_bootforge");
 
     // Hybrid ISO: auto dispatch is raw/DD, --extract forces extract mode.
     let hybrid = tmp.path().join("hybrid-linux.iso");

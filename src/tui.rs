@@ -1272,7 +1272,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, hits: &mut Hits) {
     let [brand, mode, language, quit] =
         Layout::horizontal([Min(30), Length(12), Length(8), Length(10)]).areas(head);
     frame.render_widget(
-        Paragraph::new(" dildows  /  usb writer   x64 + arm64").style(selected_style()),
+        Paragraph::new(" bootforge  /  usb writer   x64 + arm64").style(selected_style()),
         brand,
     );
     let (badge, color) = if is_root() {

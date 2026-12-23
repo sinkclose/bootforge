@@ -101,7 +101,7 @@ impl Download {
         );
         let cwd = std::env::current_dir()?;
         let staging = Builder::new()
-            .prefix(".dildows-")
+            .prefix(".bootforge-")
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(&cwd)?;
         let name = image.map_or_else(
@@ -113,7 +113,7 @@ impl Download {
                         .file_name()
                         .unwrap()
                         .to_string_lossy()
-                        .trim_start_matches(".dildows-")
+                        .trim_start_matches(".bootforge-")
                 )
             },
             |i| format!("{}-{}-x64", i.title.replace(' ', "-"), i.language),

@@ -1,5 +1,5 @@
 [package]
-name = "dildows-deployer"
+name = "bootforge"
 version = "1.1.0"
 edition = "2024"
 description = "Rufus-like Linux tool in Rust for creating bootable Windows, Linux and raw USB drives"

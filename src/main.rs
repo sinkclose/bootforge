@@ -1,13 +1,13 @@
 use anyhow::Result;
+use bootforge::cli::{cmd_doctor, cmd_flash, cmd_inspect, cmd_list};
+use bootforge::tui::run_tui;
+use bootforge::types::{FlashConfig, FsMode, PartitionScheme, Win11Tweaks};
 use clap::{Parser, Subcommand};
-use dildows_deployer::cli::{cmd_doctor, cmd_flash, cmd_inspect, cmd_list};
-use dildows_deployer::tui::run_tui;
-use dildows_deployer::types::{FlashConfig, FsMode, PartitionScheme, Win11Tweaks};
 use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
-    name = "dildows-deployer",
+    name = "bootforge",
     version,
     about = "Rufus-like Linux utility in Rust for creating bootable Windows, Linux and raw USB drives"
 )]

@@ -1,20 +1,20 @@
-name: dildows-deployer
+name: bootforge
 arch: ${PACKAGE_ARCH}
 version: ${PACKAGE_VERSION}
 release: 1
 platform: linux
 section: utils
 maintainer: sinkclose <sinkclose@users.noreply.github.com>
-homepage: https://github.com/sinkclose/dildows-deployer
+homepage: https://github.com/sinkclose/bootforge
 description: Create bootable Windows USB drives from a terminal
 license: GPL-3.0-or-later
 contents:
   - src: ${BINARY}
-    dst: /usr/bin/dildows-deployer
+    dst: /usr/bin/bootforge
     file_info:
       mode: 0755
   - src: README.md
-    dst: /usr/share/doc/dildows-deployer/README.md
+    dst: /usr/share/doc/bootforge/README.md
     file_info:
       mode: 0644
 overrides:
