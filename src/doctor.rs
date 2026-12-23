@@ -69,14 +69,39 @@ pub fn run_doctor() -> DoctorReport {
     let specs: &[(&str, bool, &str, &str)] = &[
         ("lsblk", true, "USB/disk discovery", "util-linux"),
         ("aria2c", false, "Download Microsoft ISO", "aria2"),
-        ("wimlib-imagex", false, "Apply Windows To Go images", "wimtools"),
+        (
+            "wimlib-imagex",
+            false,
+            "Apply Windows To Go images",
+            "wimtools",
+        ),
         ("bcd-sys", false, "Windows To Go boot files", "BCD-SYS"),
         ("sfdisk", true, "GPT/MBR partitioning", "fdisk / util-linux"),
-        ("wipefs", true, "Wiping stale partition signatures", "util-linux"),
-        ("mkfs.vfat", true, "Formatting FAT32 partitions", "dosfstools"),
+        (
+            "wipefs",
+            true,
+            "Wiping stale partition signatures",
+            "util-linux",
+        ),
+        (
+            "mkfs.vfat",
+            true,
+            "Formatting FAT32 partitions",
+            "dosfstools",
+        ),
         ("mkfs.ntfs", true, "Formatting NTFS partitions", "ntfs-3g"),
-        ("mount", true, "Mounting ISO & USB filesystems", "mount / util-linux"),
-        ("umount", true, "Unmounting partitions cleanly", "mount / util-linux"),
+        (
+            "mount",
+            true,
+            "Mounting ISO & USB filesystems",
+            "mount / util-linux",
+        ),
+        (
+            "umount",
+            true,
+            "Unmounting partitions cleanly",
+            "mount / util-linux",
+        ),
         (
             "wimsplit",
             false,
@@ -102,7 +127,12 @@ pub fn run_doctor() -> DoctorReport {
             "ISO fallback (limited UDF support)",
             "libarchive-tools",
         ),
-        ("udevadm", false, "Waiting for kernel partition nodes", "udev"),
+        (
+            "udevadm",
+            false,
+            "Waiting for kernel partition nodes",
+            "udev",
+        ),
         (
             "blockdev",
             false,
@@ -110,10 +140,28 @@ pub fn run_doctor() -> DoctorReport {
             "util-linux",
         ),
         (
+            "mkfs.ext4",
+            false,
+            "Formatting the ext4 root in Linux extract mode",
+            "e2fsprogs",
+        ),
+        (
+            "syslinux",
+            false,
+            "BIOS bootloader for Linux extract on FAT32",
+            "syslinux",
+        ),
+        (
+            "extlinux",
+            false,
+            "BIOS bootloader for Linux extract on ext4",
+            "extlinux",
+        ),
+        (
             "grub-install",
             false,
             "Optional Legacy BIOS x86/x64 boot support",
-            "grub-pc-bin",
+            "grub-pc-bin / grub-efi-amd64-bin",
         ),
         (
             "ms-sys",
@@ -136,8 +184,11 @@ pub fn run_doctor() -> DoctorReport {
 
     let mut kernel_filesystems = Vec::new();
     if let Ok(content) = fs::read_to_string("/proc/filesystems") {
-        for wanted in ["vfat", "ntfs3", "udf", "iso9660", "fuse"] {
-            if content.lines().any(|l| l.split_whitespace().last() == Some(wanted)) {
+        for wanted in ["vfat", "ntfs3", "ext4", "udf", "iso9660", "fuse"] {
+            if content
+                .lines()
+                .any(|l| l.split_whitespace().last() == Some(wanted))
+            {
                 kernel_filesystems.push(wanted.to_string());
             }
         }

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 #[command(
     name = "dildows-deployer",
     version,
-    about = "Rufus-like Linux utility in Rust for creating bootable Windows x64 & ARM64 USB drives"
+    about = "Rufus-like Linux utility in Rust for creating bootable Windows, Linux and raw USB drives"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -32,15 +32,15 @@ enum Commands {
         all: bool,
     },
 
-    /// Inspect a Windows ISO (architecture x64/ARM64, EFI bootloaders, WIM/ESD sizes, recommended mode)
+    /// Inspect a Windows ISO, Linux/BSD ISO, hybrid ISO or raw disk image and recommend a write mode
     Inspect {
-        /// Path to the Windows .iso file
+        /// Path to the .iso / .img file
         iso: PathBuf,
     },
 
-    /// Create a bootable Windows USB drive from an ISO image
+    /// Create a bootable USB drive from a Windows ISO, Linux ISO (raw or extract), or raw disk image
     Flash {
-        /// Path to the Windows .iso file (x64, ARM64, or multi-arch)
+        /// Path to the .iso / .img image (Windows installer, Linux ISO, or raw disk image)
         iso: PathBuf,
 
         /// Target whole-disk block device (e.g. /dev/sdb — NOT /dev/sdb1)
@@ -62,11 +62,11 @@ enum Commands {
         #[arg(long, value_enum)]
         scheme: Option<PartitionScheme>,
 
-        /// Filesystem mode: auto (FAT32+WIM split if possible), fat32 (Secure Boot native), or ntfs (Rufus UEFI:NTFS)
+        /// Filesystem mode: auto, fat32, ntfs (Rufus UEFI:NTFS) for Windows; auto/fat32/ext4 for Linux extract
         #[arg(long, value_enum, default_value_t = FsMode::Auto)]
         fs: FsMode,
 
-        /// Volume label for the Windows USB partition
+        /// Volume label (Windows default: WIN_INSTALL; Linux extract default: ISO volume label or file name)
         #[arg(long, default_value = "WIN_INSTALL")]
         label: String,
 
@@ -101,6 +101,14 @@ enum Commands {
         /// Install Legacy BIOS bootloader on MBR x64 drives (requires ms-sys or grub-pc-bin)
         #[arg(long)]
         legacy_bios: bool,
+
+        /// Force raw/DD mode (byte-for-byte write). Auto-detected for hybrid Linux ISOs and .img/.raw/.dd/.bin files
+        #[arg(long)]
+        raw: bool,
+
+        /// Force Linux extract mode: copy ISO files to FAT32/ext4 and install syslinux/extlinux/GRUB/EFI boot
+        #[arg(long)]
+        extract: bool,
 
         /// Allow flashing non-removable / loop devices (system disks are ALWAYS blocked)
         #[arg(long)]
@@ -145,6 +153,8 @@ fn main() -> Result<()> {
             local_user,
             drivers,
             legacy_bios,
+            raw,
+            extract,
             allow_non_removable,
             dry_run,
             yes,
@@ -170,6 +180,8 @@ fn main() -> Result<()> {
                 legacy_bios,
                 allow_non_removable,
                 dry_run,
+                raw,
+                extract,
             };
             cmd_flash(cfg, yes)
         }

@@ -1,8 +1,8 @@
 [package]
 name = "dildows-deployer"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
-description = "Rufus-like Linux tool in Rust for creating bootable Windows USB drives (x64 & ARM64)"
+description = "Rufus-like Linux tool in Rust for creating bootable Windows, Linux and raw USB drives"
 license = "GPL-3.0-or-later"
 
 [dependencies]

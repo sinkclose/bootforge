@@ -781,7 +781,10 @@ fn install_legacy_bios_bootloader(
     Ok(())
 }
 
-fn sync_with_live_monitoring(dev_path: &Path, events: &Option<Sender<FlashEvent>>) -> Result<()> {
+pub(crate) fn sync_with_live_monitoring(
+    dev_path: &Path,
+    events: &Option<Sender<FlashEvent>>,
+) -> Result<()> {
     let dev = dev_path.to_path_buf();
     let handle = thread::spawn(move || {
         // SAFETY: libc::sync() is a safe POSIX syscall that flushes all dirty buffers to disk.

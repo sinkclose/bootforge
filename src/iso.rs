@@ -5,7 +5,7 @@ use crate::types::{
 };
 use anyhow::{Context, Result, bail};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
@@ -19,7 +19,8 @@ pub fn detect_pe_arch(bytes: &[u8]) -> Option<TargetArch> {
     if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
         return None;
     }
-    let pe_offset = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+    let pe_offset =
+        u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
     if pe_offset + 6 > bytes.len() {
         return None;
     }
@@ -72,7 +73,9 @@ fn list_iso_entries(iso_path: &Path) -> Result<Vec<IsoEntry>> {
     if command_exists("bsdtar") {
         return list_iso_entries_bsdtar(iso_path);
     }
-    bail!("Neither `7z` (package: 7zip) nor `bsdtar` (package: libarchive-tools) is installed to inspect ISO files.")
+    bail!(
+        "Neither `7z` (package: 7zip) nor `bsdtar` (package: libarchive-tools) is installed to inspect ISO files."
+    )
 }
 
 fn list_iso_entries_7z(mut command: Command, iso_path: &Path) -> Result<Vec<IsoEntry>> {
@@ -175,6 +178,21 @@ fn list_iso_entries_bsdtar(iso_path: &Path) -> Result<Vec<IsoEntry>> {
     Ok(entries)
 }
 
+fn read_iso_volume_label(iso_path: &Path) -> Option<String> {
+    let mut file = fs::File::open(iso_path).ok()?;
+    file.seek(SeekFrom::Start(32768)).ok()?;
+    let mut pvd = [0u8; 72];
+    file.read_exact(&mut pvd).ok()?;
+    if &pvd[1..6] != b"CD001" {
+        return None;
+    }
+    let raw = &pvd[40..72];
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let label: String = raw[..end].iter().map(|&b| b as char).collect();
+    let label = label.trim().to_string();
+    (!label.is_empty()).then_some(label)
+}
+
 /// Inspect a Windows ISO image and determine its architecture (x64, ARM64, x86, Multi-Arch),
 /// WIM/ESD layout, >4 GiB files, and recommended partition/filesystem settings.
 pub fn inspect_iso(iso_path: &Path) -> Result<IsoInfo> {
@@ -184,6 +202,7 @@ pub fn inspect_iso(iso_path: &Path) -> Result<IsoInfo> {
     let meta = fs::metadata(iso_path)
         .with_context(|| format!("Failed to stat ISO {}", iso_path.display()))?;
     let iso_size_bytes = meta.len();
+    let volume_label = read_iso_volume_label(iso_path);
 
     let entries = list_iso_entries(iso_path)?;
     if entries.is_empty() {
@@ -200,6 +219,9 @@ pub fn inspect_iso(iso_path: &Path) -> Result<IsoInfo> {
     let mut has_bootia32 = false;
     let mut has_bootmgr = false;
     let mut has_setup_exe = false;
+    let mut has_isolinux_cfg = false;
+    let mut has_syslinux_cfg = false;
+    let mut has_boot_grub_cfg = false;
     let mut setup_exe_rel: Option<String> = None;
     let mut bootx64_rel: Option<String> = None;
     let mut bootaa64_rel: Option<String> = None;
@@ -231,6 +253,15 @@ pub fn inspect_iso(iso_path: &Path) -> Result<IsoInfo> {
         } else if lower == "setup.exe" {
             has_setup_exe = true;
             setup_exe_rel = Some(e.path.clone());
+        } else if lower == "isolinux/isolinux.cfg" || lower.ends_with("/isolinux/isolinux.cfg") {
+            has_isolinux_cfg = true;
+        } else if lower == "syslinux/syslinux.cfg" || lower.ends_with("/syslinux/syslinux.cfg") {
+            has_syslinux_cfg = true;
+        } else if lower == "boot/grub/grub.cfg"
+            || lower.ends_with("/boot/grub/grub.cfg")
+            || lower.ends_with("/grub2/grub.cfg")
+        {
+            has_boot_grub_cfg = true;
         } else if lower == "sources/install.wim" || lower.ends_with("/sources/install.wim") {
             install_wim_path = Some(e.path.clone());
             install_wim_size = Some(e.size);
@@ -318,6 +349,7 @@ pub fn inspect_iso(iso_path: &Path) -> Result<IsoInfo> {
     Ok(IsoInfo {
         path: iso_path.to_path_buf(),
         iso_size_bytes,
+        volume_label,
         total_content_bytes,
         file_count,
         arch,
@@ -326,6 +358,9 @@ pub fn inspect_iso(iso_path: &Path) -> Result<IsoInfo> {
         has_bootia32,
         has_bootmgr,
         has_setup_exe,
+        has_isolinux_cfg,
+        has_syslinux_cfg,
+        has_boot_grub_cfg,
         install_wim_path,
         install_wim_size,
         install_esd_path,
@@ -350,6 +385,7 @@ pub fn resolve_fs_mode(info: &IsoInfo, requested: FsMode) -> Result<ResolvedFsMo
         });
 
     match requested {
+        FsMode::Ext4 => bail!("ext4 is only supported for Linux extract mode, not Windows ISOs."),
         FsMode::Ntfs => Ok(ResolvedFsMode::NtfsUefiNtfs),
         FsMode::Fat32 => {
             if info.oversized_files.is_empty() {

@@ -98,11 +98,14 @@ impl fmt::Display for PartitionScheme {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 pub enum FsMode {
     /// Automatically pick FAT32 (+ WIM split if needed for Secure Boot) or NTFS + UEFI:NTFS
+    /// (Windows), or FAT32/ext4 for Linux extract mode
     Auto,
     /// Pure FAT32 (splits install.wim > 4 GiB into .swm; 100% Secure Boot compatible on x64 & ARM64)
     Fat32,
     /// Rufus-style NTFS + 1 MiB UEFI:NTFS boot partition (no WIM split; supports x64 & ARM64 UEFI)
     Ntfs,
+    /// ext4 root + ESP (Linux extract mode only; preserves symlinks and permissions)
+    Ext4,
 }
 
 impl fmt::Display for FsMode {
@@ -111,6 +114,7 @@ impl fmt::Display for FsMode {
             FsMode::Auto => write!(f, "Auto"),
             FsMode::Fat32 => write!(f, "FAT32 (+ WIM Split)"),
             FsMode::Ntfs => write!(f, "NTFS + UEFI:NTFS"),
+            FsMode::Ext4 => write!(f, "ext4 (Linux extract)"),
         }
     }
 }
@@ -177,6 +181,7 @@ pub struct IsoEntry {
 pub struct IsoInfo {
     pub path: PathBuf,
     pub iso_size_bytes: u64,
+    pub volume_label: Option<String>,
     pub total_content_bytes: u64,
     pub file_count: usize,
     pub arch: TargetArch,
@@ -185,6 +190,9 @@ pub struct IsoInfo {
     pub has_bootia32: bool,
     pub has_bootmgr: bool,
     pub has_setup_exe: bool,
+    pub has_isolinux_cfg: bool,
+    pub has_syslinux_cfg: bool,
+    pub has_boot_grub_cfg: bool,
     pub install_wim_path: Option<String>,
     pub install_wim_size: Option<u64>,
     pub install_esd_path: Option<String>,
@@ -225,6 +233,10 @@ pub struct FlashConfig {
     pub legacy_bios: bool,
     pub allow_non_removable: bool,
     pub dry_run: bool,
+    /// Force raw/DD mode (hybrid Linux ISO or raw disk image). Auto-detected when false.
+    pub raw: bool,
+    /// Force Linux extract mode (copy ISO files to FAT32/ext4 and install a bootloader).
+    pub extract: bool,
 }
 
 impl FlashConfig {
@@ -264,6 +276,8 @@ pub enum FlashPhase {
     CopyFiles,
     SplitWim,
     PostProcess,
+    InstallBootloader,
+    WriteRaw,
     SyncBuffers,
     Done,
 }
@@ -279,10 +293,12 @@ impl fmt::Display for FlashPhase {
             FlashPhase::Partition => write!(f, "Wiping & creating partition table"),
             FlashPhase::Format => write!(f, "Formatting filesystems"),
             FlashPhase::WriteUefiNtfs => write!(f, "Writing UEFI:NTFS boot partition"),
-            FlashPhase::MountIso => write!(f, "Opening Windows ISO"),
-            FlashPhase::CopyFiles => write!(f, "Copying Windows installation files"),
+            FlashPhase::MountIso => write!(f, "Opening source image"),
+            FlashPhase::CopyFiles => write!(f, "Copying files to target drive"),
             FlashPhase::SplitWim => write!(f, "Splitting install.wim for FAT32"),
             FlashPhase::PostProcess => write!(f, "Applying Windows tweaks & boot files"),
+            FlashPhase::InstallBootloader => write!(f, "Installing bootloader & boot files"),
+            FlashPhase::WriteRaw => write!(f, "Writing raw image byte-for-byte"),
             FlashPhase::SyncBuffers => write!(f, "Flushing write caches to USB"),
             FlashPhase::Done => write!(f, "Completed"),
         }
@@ -342,6 +358,8 @@ mod tests {
             legacy_bios: false,
             allow_non_removable: false,
             dry_run: false,
+            raw: false,
+            extract: false,
         };
         assert_eq!(cfg.sanitized_label(false), "WINDOWS11AR");
         assert_eq!(cfg.sanitized_label(true), "Windows11ARM64");

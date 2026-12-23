@@ -118,6 +118,33 @@ pub fn wipe_and_partition(
         }
     };
 
+    apply_partition_script(dev_path, &script)?;
+
+    let p1 = partition_path(dev_path, 1);
+    let p2 = if needs_uefi_ntfs || portable {
+        Some(partition_path(dev_path, 2))
+    } else {
+        None
+    };
+
+    wait_for_device_node(&p1, Duration::from_secs(10))?;
+    if let Some(ref p2_path) = p2 {
+        wait_for_device_node(p2_path, Duration::from_secs(10))?;
+    }
+
+    Ok(PartitionLayout {
+        data_partition: if portable {
+            partition_path(dev_path, 2)
+        } else {
+            p1.clone()
+        },
+        esp: portable.then_some(p1),
+        uefi_ntfs_partition: p2.filter(|_| needs_uefi_ntfs),
+    })
+}
+
+/// Wipe signatures, apply an sfdisk script and ask the kernel to reread partitions.
+pub fn apply_partition_script(dev_path: &Path, script: &str) -> Result<()> {
     let wipe_out = Command::new(resolve_command("wipefs"))
         .args(["-a", "-f"])
         .arg(dev_path)
@@ -131,7 +158,6 @@ pub fn wipe_and_partition(
         );
     }
 
-    // 3. Apply partition table via sfdisk
     let mut child = Command::new(resolve_command("sfdisk"))
         .args(["--wipe", "always", "--wipe-partitions", "always"])
         .arg(dev_path)
@@ -158,7 +184,6 @@ pub fn wipe_and_partition(
         );
     }
 
-    // 4. Inform kernel & wait for partition device nodes
     let _ = Command::new(resolve_command("blockdev"))
         .arg("--rereadpt")
         .arg(dev_path)
@@ -173,31 +198,10 @@ pub fn wipe_and_partition(
             .args(["settle", "--timeout=15"])
             .output();
     }
-
-    let p1 = partition_path(dev_path, 1);
-    let p2 = if needs_uefi_ntfs || portable {
-        Some(partition_path(dev_path, 2))
-    } else {
-        None
-    };
-
-    wait_for_device_node(&p1, Duration::from_secs(10))?;
-    if let Some(ref p2_path) = p2 {
-        wait_for_device_node(p2_path, Duration::from_secs(10))?;
-    }
-
-    Ok(PartitionLayout {
-        data_partition: if portable {
-            partition_path(dev_path, 2)
-        } else {
-            p1.clone()
-        },
-        esp: portable.then_some(p1),
-        uefi_ntfs_partition: p2.filter(|_| needs_uefi_ntfs),
-    })
+    Ok(())
 }
 
-fn wait_for_device_node(path: &Path, timeout: Duration) -> Result<()> {
+pub(crate) fn wait_for_device_node(path: &Path, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if path.exists() {
@@ -246,6 +250,36 @@ pub fn format_data_partition(part_path: &Path, fs_mode: ResolvedFsMode, label: &
     Ok(())
 }
 
+/// Format a partition as ext4 (Linux extract mode).
+pub fn format_ext4_partition(part_path: &Path, label: &str) -> Result<()> {
+    let out = Command::new(resolve_command("mkfs.ext4"))
+        .args(["-F", "-q", "-L", label])
+        .arg(part_path)
+        .output()
+        .with_context(|| format!("Failed to run mkfs.ext4 on {}", part_path.display()))?;
+    if !out.status.success() {
+        bail!(
+            "mkfs.ext4 failed on {}: {}",
+            part_path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
+}
+
+/// Write raw boot code (e.g. syslinux mbr.bin / gptmbr.bin) into the first 440 bytes of the disk.
+pub fn write_mbr_boot_code(dev_path: &Path, code: &[u8]) -> Result<()> {
+    let take = code.len().min(440);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .open(dev_path)
+        .with_context(|| format!("Failed to open {} for boot code", dev_path.display()))?;
+    f.write_all(&code[..take])
+        .with_context(|| format!("Failed to write boot code to {}", dev_path.display()))?;
+    f.sync_all()?;
+    Ok(())
+}
+
 /// Write the embedded Rufus `uefi-ntfs.img` directly onto the 1 MiB UEFI:NTFS partition.
 pub fn write_uefi_ntfs_partition(part2_path: &Path) -> Result<()> {
     let mut f = OpenOptions::new()
@@ -268,6 +302,12 @@ pub fn write_uefi_ntfs_partition(part2_path: &Path) -> Result<()> {
     Ok(())
 }
 
+enum MountFs {
+    Vfat,
+    Ntfs,
+    Ext4,
+}
+
 /// RAII mount guard for the target USB data partition; always cleanly unmounts on drop.
 pub struct MountGuard {
     dir: TempDir,
@@ -283,12 +323,28 @@ impl MountGuard {
         Self::open(part_path, fs_mode, true)
     }
 
+    pub fn mount_ext4(part_path: &Path) -> Result<Self> {
+        Self::open_fstype(part_path, MountFs::Ext4, false)
+    }
+
+    pub fn read_only_ext4(part_path: &Path) -> Result<Self> {
+        Self::open_fstype(part_path, MountFs::Ext4, true)
+    }
+
     fn open(part_path: &Path, fs_mode: ResolvedFsMode, read_only: bool) -> Result<Self> {
+        let kind = match fs_mode {
+            ResolvedFsMode::Fat32 | ResolvedFsMode::Fat32WimSplit => MountFs::Vfat,
+            ResolvedFsMode::NtfsUefiNtfs | ResolvedFsMode::WindowsToGo => MountFs::Ntfs,
+        };
+        Self::open_fstype(part_path, kind, read_only)
+    }
+
+    fn open_fstype(part_path: &Path, fs_kind: MountFs, read_only: bool) -> Result<Self> {
         let dir = TempDir::new().context("Failed to create mountpoint directory")?;
         let access = if read_only { "-r" } else { "-w" };
 
-        match fs_mode {
-            ResolvedFsMode::Fat32 | ResolvedFsMode::Fat32WimSplit => {
+        match fs_kind {
+            MountFs::Vfat => {
                 let out = Command::new(resolve_command("mount"))
                     .arg(access)
                     .args(["-t", "vfat", "-o", "utf8,shortname=mixed"])
@@ -314,7 +370,7 @@ impl MountGuard {
                     }
                 }
             }
-            ResolvedFsMode::NtfsUefiNtfs | ResolvedFsMode::WindowsToGo => {
+            MountFs::Ntfs => {
                 // Prefer fast in-kernel ntfs3 driver, fallback to FUSE ntfs-3g, then auto
                 let attempts: &[(&str, &[&str])] = &[
                     ("ntfs3", &["-t", "ntfs3", "-o", "iocharset=utf8"]),
@@ -340,6 +396,22 @@ impl MountGuard {
                         "Failed to mount NTFS partition {}: {}",
                         part_path.display(),
                         last_err.trim()
+                    );
+                }
+            }
+            MountFs::Ext4 => {
+                let out = Command::new(resolve_command("mount"))
+                    .arg(access)
+                    .args(["-t", "ext4"])
+                    .arg(part_path)
+                    .arg(dir.path())
+                    .output()
+                    .context("Failed to run ext4 mount")?;
+                if !out.status.success() {
+                    bail!(
+                        "Failed to mount ext4 partition {}: {}",
+                        part_path.display(),
+                        String::from_utf8_lossy(&out.stderr)
                     );
                 }
             }

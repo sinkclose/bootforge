@@ -1,9 +1,11 @@
 use crate::device::{BlockDevice, list_block_devices};
 use crate::doctor::is_root;
 use crate::download::{CATALOG, Download};
+use crate::extract;
 use crate::flasher::{build_flash_plan, flash_windows_usb};
 use crate::iso::{self, inspect_iso};
 use crate::locale::{self, Text};
+use crate::raw::{self, RawImageInfo, RawKind};
 use crate::types::{
     FlashConfig, FlashEvent, FlashPhase, FsMode, IsoInfo, PartitionScheme, ResolvedFsMode,
     Win11Tweaks,
@@ -113,6 +115,15 @@ enum AppScreen {
     Flashing,
 }
 
+fn is_image_file(path: &std::path::Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "iso" | "img" | "raw" | "dd" | "bin"
+        )
+    })
+}
+
 struct Browser {
     dir: PathBuf,
     entries: Vec<(PathBuf, bool)>,
@@ -126,12 +137,7 @@ impl Browser {
         for entry in fs::read_dir(&dir)?.flatten() {
             let path = entry.path();
             let folder = path.is_dir();
-            if folder
-                || (path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
-                    && path.is_file())
-            {
+            if folder || (is_image_file(&path) && path.is_file()) {
                 entries.push((path, folder));
             }
         }
@@ -192,6 +198,9 @@ struct App {
     iso_candidates: Vec<PathBuf>,
     iso_path: String,
     iso_info: Option<IsoInfo>,
+    extract_info: Option<IsoInfo>,
+    raw_info: Option<RawImageInfo>,
+    prefer_extract: bool,
     iso_error: Option<String>,
 
     scheme: SchemeChoice,
@@ -223,6 +232,9 @@ impl App {
             iso_candidates: Vec::new(),
             iso_path: String::new(),
             iso_info: None,
+            extract_info: None,
+            raw_info: None,
+            prefer_extract: false,
             iso_error: None,
             scheme: SchemeChoice::Auto,
             fs_mode: FsMode::Auto,
@@ -287,22 +299,71 @@ impl App {
 
     fn inspect_current_iso(&mut self) {
         let trimmed = self.iso_path.trim();
+        self.prefer_extract = false;
         if trimmed.is_empty() {
             self.iso_info = None;
+            self.extract_info = None;
+            self.raw_info = None;
             self.iso_error = None;
             return;
         }
         let path = PathBuf::from(trimmed);
-        match inspect_iso(&path) {
-            Ok(info) => {
-                self.iso_info = Some(info);
+        match raw::select_raw_mode(&path, false) {
+            Ok(Some(raw)) => {
+                self.raw_info = Some(raw);
+                self.iso_info = None;
+                self.extract_info = None;
                 self.iso_error = None;
+                match inspect_iso(&path) {
+                    Ok(info) if info.is_likely_windows_iso() => {
+                        self.iso_info = Some(info);
+                        self.raw_info = None;
+                    }
+                    Ok(info) => {
+                        self.extract_info = Some(info);
+                    }
+                    Err(_) => {}
+                }
+            }
+            Ok(None) => {
+                self.raw_info = None;
+                match inspect_iso(&path) {
+                    Ok(info) if info.is_likely_windows_iso() => {
+                        self.iso_info = Some(info);
+                        self.extract_info = None;
+                        self.iso_error = None;
+                    }
+                    Ok(info) => {
+                        self.iso_info = None;
+                        self.extract_info = Some(info);
+                        self.iso_error = None;
+                    }
+                    Err(e) => {
+                        self.iso_info = None;
+                        self.extract_info = None;
+                        self.iso_error = Some(e.to_string());
+                    }
+                }
             }
             Err(e) => {
+                self.raw_info = None;
                 self.iso_info = None;
+                self.extract_info = None;
                 self.iso_error = Some(e.to_string());
             }
         }
+    }
+
+    fn is_dual_linux(&self) -> bool {
+        self.raw_info.is_some() && self.extract_info.is_some()
+    }
+
+    fn use_raw(&self) -> bool {
+        self.raw_info.is_some() && (!self.prefer_extract || self.extract_info.is_none())
+    }
+
+    fn use_extract(&self) -> bool {
+        self.extract_info.is_some() && (self.prefer_extract || self.raw_info.is_none())
     }
 
     fn build_config(&self) -> Result<FlashConfig, String> {
@@ -324,24 +385,42 @@ impl App {
             Some(u.to_string())
         };
 
+        let is_raw = self.use_raw();
+        let is_extract = self.use_extract();
         Ok(FlashConfig {
             check_blocks: self.check_blocks,
             verify: self.verify,
-            windows_to_go: self.portable.then_some(self.index),
+            windows_to_go: if is_raw || is_extract {
+                None
+            } else {
+                self.portable.then_some(self.index)
+            },
             iso_path: iso,
             target_device: dev.path.clone(),
-            scheme: if self.portable {
+            scheme: if is_raw {
+                None
+            } else if is_extract {
+                self.scheme.as_option()
+            } else if self.portable {
                 Some(PartitionScheme::Gpt)
             } else {
                 self.scheme.as_option()
             },
-            fs_mode: if self.portable {
+            fs_mode: if is_raw {
+                FsMode::Auto
+            } else if is_extract {
+                if self.fs_mode == FsMode::Ntfs {
+                    FsMode::Auto
+                } else {
+                    self.fs_mode
+                }
+            } else if self.portable {
                 FsMode::Ntfs
             } else {
                 self.fs_mode
             },
             label: self.label.clone(),
-            tweaks: if self.portable {
+            tweaks: if is_raw || is_extract || self.portable {
                 Win11Tweaks::default()
             } else {
                 tweaks
@@ -350,6 +429,8 @@ impl App {
             legacy_bios: false,
             allow_non_removable: self.show_all_devices,
             dry_run: false,
+            raw: is_raw,
+            extract: is_extract,
         })
     }
 
@@ -366,6 +447,58 @@ impl App {
                 return;
             }
         };
+        if self.use_raw() {
+            match raw::build_raw_plan(&cfg) {
+                Ok(plan) => {
+                    let summary = vec![
+                        format!(
+                            "{}: {} ({})",
+                            ui.target,
+                            plan.target_path.display(),
+                            format_bytes(plan.target_size_bytes)
+                        ),
+                        format!("{}: {}", ui.mode, raw_kind_label(ui, plan.image.kind)),
+                        self.checks_label(),
+                        format!(
+                            "{}: {}",
+                            ui.image_title.trim(),
+                            format_bytes(plan.image.size_bytes)
+                        ),
+                        format!("image: {}", plan.image.path.display()),
+                    ];
+                    self.screen = AppScreen::Confirm { summary };
+                }
+                Err(e) => {
+                    self.status_msg = format!("{}: {e}", ui.cannot_write);
+                }
+            }
+            return;
+        }
+        if self.use_extract() {
+            match extract::build_extract_plan(&cfg) {
+                Ok(plan) => {
+                    let summary = vec![
+                        format!(
+                            "{}: {} ({})",
+                            ui.target,
+                            plan.target_path.display(),
+                            format_bytes(plan.target_size_bytes)
+                        ),
+                        format!("{}: {}", ui.mode, ui.extract_mode),
+                        self.checks_label(),
+                        format!("{}: {}", ui.table, plan.scheme.to_string().to_lowercase()),
+                        format!("{}: {}", ui.fs.trim(), plan.fs),
+                        format!("{}: {}", ui.label, plan.label),
+                        format!("iso: {}", plan.iso_info.path.display()),
+                    ];
+                    self.screen = AppScreen::Confirm { summary };
+                }
+                Err(e) => {
+                    self.status_msg = format!("{}: {e}", ui.cannot_write);
+                }
+            }
+            return;
+        }
         match build_flash_plan(&cfg) {
             Ok(plan) => {
                 let sb = match plan.resolved_fs {
@@ -402,7 +535,11 @@ impl App {
     }
 
     fn mode_label(&self) -> String {
-        if self.portable {
+        if self.use_raw() {
+            "raw (dd)".to_string()
+        } else if self.use_extract() {
+            self.ui.extract_mode.to_string()
+        } else if self.portable {
             format!("windows to go #{} ({})", self.index, self.ui.experimental)
         } else {
             self.ui.installer.into()
@@ -450,15 +587,30 @@ impl App {
                 return;
             }
         };
+        let is_raw = self.use_raw();
+        let is_extract = self.use_extract();
         let total = self
-            .iso_info
+            .raw_info
             .as_ref()
-            .map(|i| i.total_content_bytes)
+            .map(|r| r.size_bytes)
+            .or_else(|| {
+                self.iso_info
+                    .as_ref()
+                    .or(self.extract_info.as_ref())
+                    .map(|i| i.total_content_bytes)
+            })
             .unwrap_or(0);
         let (tx, rx) = mpsc::channel();
         let tx_err = tx.clone();
         thread::spawn(move || {
-            if let Err(err) = flash_windows_usb(&cfg, Some(tx)) {
+            let result = if is_raw {
+                raw::flash_raw_image(&cfg, Some(tx)).map(|_| ())
+            } else if is_extract {
+                extract::flash_linux_usb(&cfg, Some(tx)).map(|_| ())
+            } else {
+                flash_windows_usb(&cfg, Some(tx)).map(|_| ())
+            };
+            if let Err(err) = result {
                 let _ = tx_err.send(FlashEvent::Error(format!("{err:#}")));
             }
         });
@@ -491,6 +643,7 @@ impl App {
                         p,
                         FlashPhase::Apply
                             | FlashPhase::CopyFiles
+                            | FlashPhase::WriteRaw
                             | FlashPhase::Scan
                             | FlashPhase::Verify
                     ) {
@@ -546,11 +699,7 @@ fn discover_isos() -> Vec<PathBuf> {
         if let Ok(rd) = fs::read_dir(&dir) {
             for entry in rd.flatten() {
                 let path = entry.path();
-                if path.is_file()
-                    && let Some(ext) = path.extension()
-                    && ext.eq_ignore_ascii_case("iso")
-                    && !found.contains(&path)
-                {
+                if path.is_file() && is_image_file(&path) && !found.contains(&path) {
                     found.push(path);
                 }
             }
@@ -904,6 +1053,17 @@ fn handle_key(app: &mut App, mut key: KeyEvent) -> bool {
                     }
                 }
                 KeyCode::Char('p') => app.screen = AppScreen::Options,
+                KeyCode::Char('e') if app.is_dual_linux() => {
+                    app.prefer_extract = !app.prefer_extract;
+                    if app.use_extract() && app.fs_mode == FsMode::Ntfs {
+                        app.fs_mode = FsMode::Auto;
+                    }
+                    app.status_msg = if app.use_extract() {
+                        app.ui.extract_mode.into()
+                    } else {
+                        app.ui.raw_mode.into()
+                    };
+                }
                 KeyCode::Char('o') => {
                     let path = PathBuf::from(app.iso_path.trim());
                     let dir = path
@@ -969,10 +1129,20 @@ fn handle_key(app: &mut App, mut key: KeyEvent) -> bool {
                             }
                         }
                         FocusField::FsMode => {
-                            app.fs_mode = match (app.fs_mode, key.code == KeyCode::Left) {
-                                (FsMode::Auto, false) | (FsMode::Ntfs, true) => FsMode::Fat32,
-                                (FsMode::Fat32, false) | (FsMode::Auto, true) => FsMode::Ntfs,
-                                _ => FsMode::Auto,
+                            let left = key.code == KeyCode::Left;
+                            app.fs_mode = if app.use_extract() {
+                                match (app.fs_mode, left) {
+                                    (FsMode::Auto, false) | (FsMode::Ext4, true) => FsMode::Fat32,
+                                    (FsMode::Fat32, false) | (FsMode::Auto, true) => FsMode::Ext4,
+                                    (FsMode::Ext4, false) | (FsMode::Fat32, true) => FsMode::Auto,
+                                    _ => FsMode::Auto,
+                                }
+                            } else {
+                                match (app.fs_mode, left) {
+                                    (FsMode::Auto, false) | (FsMode::Ntfs, true) => FsMode::Fat32,
+                                    (FsMode::Fat32, false) | (FsMode::Auto, true) => FsMode::Ntfs,
+                                    _ => FsMode::Auto,
+                                }
                             };
                         }
                         FocusField::BypassHw => {
@@ -1041,6 +1211,13 @@ fn cycle_iso_candidate(app: &mut App, forward: bool) {
     app.inspect_current_iso();
 }
 
+fn raw_kind_label(ui: &Text, kind: RawKind) -> &'static str {
+    match kind {
+        RawKind::HybridIso => ui.raw_hybrid,
+        RawKind::DiskImage => ui.raw_disk,
+    }
+}
+
 const ACCENT: Color = Color::LightCyan;
 const BAR: Color = Color::Indexed(24);
 const DIM: Color = Color::Indexed(245);
@@ -1095,7 +1272,7 @@ fn draw_ui(frame: &mut Frame, app: &mut App, hits: &mut Hits) {
     let [brand, mode, language, quit] =
         Layout::horizontal([Min(30), Length(12), Length(8), Length(10)]).areas(head);
     frame.render_widget(
-        Paragraph::new(" dildows  /  windows usb   x64 + arm64").style(selected_style()),
+        Paragraph::new(" dildows  /  usb writer   x64 + arm64").style(selected_style()),
         brand,
     );
     let (badge, color) = if is_root() {
@@ -1489,7 +1666,7 @@ fn draw_configure(frame: &mut Frame, area: Rect, app: &mut App, hits: &mut Hits)
     };
     frame.render_widget(
         input(&app.iso_path, IsoPath, ui.path, path.width - 2)
-            .block(panel(" 02  windows iso ", app.focus == IsoPath)),
+            .block(panel(ui.image_title, app.focus == IsoPath)),
         path,
     );
     hits.push((path, Target::Field(IsoPath)));
@@ -1501,7 +1678,68 @@ fn draw_configure(frame: &mut Frame, area: Rect, app: &mut App, hits: &mut Hits)
         KeyCode::Char('o'),
         BAR,
     );
-    let lines = if let Some(i) = &app.iso_info {
+    let lines = if app.use_raw() {
+        if let Some(r) = &app.raw_info {
+            vec![
+                Line::styled(
+                    format!(
+                        " {} / {}",
+                        raw_kind_label(ui, r.kind),
+                        format_bytes(r.size_bytes)
+                    ),
+                    Style::default().fg(Color::LightGreen),
+                ),
+                Line::from(format!(
+                    " iso9660: {}   el torito: {}",
+                    ui.flag(r.has_iso9660),
+                    ui.flag(r.has_eltorito)
+                )),
+                Line::from(format!(
+                    " mbr: {}   bootable: {}   gpt: {}",
+                    ui.flag(r.has_mbr_sig && r.has_mbr_table),
+                    ui.flag(r.bootable_mbr),
+                    ui.flag(r.has_gpt)
+                )),
+                Line::styled(
+                    format!(" {}", ui.raw_mode),
+                    Style::default().fg(Color::Yellow),
+                ),
+            ]
+        } else {
+            Vec::new()
+        }
+    } else if app.use_extract() {
+        if let Some(i) = &app.extract_info {
+            vec![
+                Line::styled(
+                    format!(
+                        " linux iso / {} / {}: {}",
+                        format_bytes(i.total_content_bytes),
+                        ui.files,
+                        i.file_count
+                    ),
+                    Style::default().fg(Color::LightGreen),
+                ),
+                Line::from(format!(
+                    " efi: {}{}{}",
+                    if i.has_bootx64 { "x64 " } else { "" },
+                    if i.has_bootaa64 { "arm64 " } else { "" },
+                    if i.has_bootia32 { "ia32" } else { "" }
+                )),
+                Line::from(format!(
+                    " syslinux: {}   grub: {}",
+                    ui.flag(i.has_isolinux_cfg || i.has_syslinux_cfg),
+                    ui.flag(i.has_boot_grub_cfg)
+                )),
+                Line::styled(
+                    format!(" {}", ui.extract_mode),
+                    Style::default().fg(Color::Yellow),
+                ),
+            ]
+        } else {
+            Vec::new()
+        }
+    } else if let Some(i) = &app.iso_info {
         let mut lines = vec![
             Line::styled(
                 format!(
@@ -1563,11 +1801,14 @@ fn draw_configure(frame: &mut Frame, area: Rect, app: &mut App, hits: &mut Hits)
             .block(panel(ui.details, false)),
         info,
     );
+    let is_raw = app.use_raw();
     for (rect, title, value, field) in [
         (
             scheme,
             ui.scheme,
-            if app.portable {
+            if is_raw {
+                ui.raw_mode
+            } else if app.portable {
                 "gpt"
             } else {
                 match app.scheme {
@@ -1581,29 +1822,32 @@ fn draw_configure(frame: &mut Frame, area: Rect, app: &mut App, hits: &mut Hits)
         (
             fs,
             ui.fs,
-            if app.portable {
+            if is_raw {
+                ui.raw_mode
+            } else if app.portable {
                 "ntfs + efi"
             } else {
                 match app.fs_mode {
                     crate::types::FsMode::Auto => ui.auto,
                     crate::types::FsMode::Fat32 => ui.split,
                     crate::types::FsMode::Ntfs => "ntfs + uefi:ntfs",
+                    crate::types::FsMode::Ext4 => "ext4",
                 }
             },
             FsMode,
         ),
     ] {
         frame.render_widget(
-            Paragraph::new(if app.portable {
+            Paragraph::new(if app.portable || is_raw {
                 value.to_owned()
             } else {
                 format!("<  {value}  >")
             })
             .alignment(Alignment::Center)
-            .block(panel(title, app.focus == field)),
+            .block(panel(title, !is_raw && app.focus == field)),
             rect,
         );
-        if !app.portable {
+        if !app.portable && !is_raw {
             hits.push((rect, Target::Field(field)));
         }
     }
@@ -1613,7 +1857,9 @@ fn draw_configure(frame: &mut Frame, area: Rect, app: &mut App, hits: &mut Hits)
             .block(panel(&label_title, app.focus == Label)),
         label,
     );
-    hits.push((label, Target::Field(Label)));
+    if !is_raw {
+        hits.push((label, Target::Field(Label)));
+    }
     if app.portable {
         frame.render_widget(
             Paragraph::new(format!(
@@ -1624,6 +1870,36 @@ fn draw_configure(frame: &mut Frame, area: Rect, app: &mut App, hits: &mut Hits)
             options,
         );
         hits.push((options, Target::Key(KeyCode::Char('p'))));
+        return;
+    }
+    if is_raw || app.use_extract() {
+        let note = if is_raw { ui.raw_note } else { ui.extract_note };
+        let switch = if app.is_dual_linux() {
+            Some(if is_raw {
+                ui.extract_switch
+            } else {
+                ui.raw_switch
+            })
+        } else {
+            None
+        };
+        let text = switch
+            .map(|hint| format!("{hint}\n{note}"))
+            .unwrap_or_else(|| note.to_string());
+        let title = if is_raw {
+            ui.raw_image
+        } else {
+            " 04  linux extract "
+        };
+        frame.render_widget(
+            Paragraph::new(text)
+                .wrap(Wrap { trim: true })
+                .block(panel(title, false)),
+            options,
+        );
+        if app.is_dual_linux() {
+            hits.push((options, Target::Key(KeyCode::Char('e'))));
+        }
         return;
     }
     let tweaks = [
@@ -1925,6 +2201,107 @@ mod tests {
     }
 
     #[test]
+    fn hybrid_iso_selects_raw_mode_in_tui() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut image = vec![0u8; 64 * 1024];
+        image[510] = 0x55;
+        image[511] = 0xAA;
+        image[446] = 0x80;
+        image[446 + 4] = 0x17;
+        image[32768] = 1;
+        image[32769..32774].copy_from_slice(b"CD001");
+        let path = dir.path().join("linux.iso");
+        fs::write(&path, image).unwrap();
+
+        let mut app = App::empty();
+        app.ui = &locale::EN;
+        app.iso_path = path.to_string_lossy().into_owned();
+        app.inspect_current_iso();
+        assert!(app.raw_info.is_some());
+        assert!(app.iso_info.is_none());
+        assert_eq!(app.mode_label(), "raw (dd)");
+        let hits = render(&mut app, 80, 24);
+        assert!(
+            !hits
+                .iter()
+                .any(|(_, t)| matches!(t, Target::Field(FocusField::Scheme | FocusField::FsMode)))
+        );
+    }
+
+    #[test]
+    fn extract_mode_toggle_switches_linux_modes() {
+        let path = PathBuf::from("/tmp/linux-test.iso");
+        let mut app = App::empty();
+        app.ui = &locale::EN;
+        app.iso_path = path.to_string_lossy().into_owned();
+        app.raw_info = Some(RawImageInfo {
+            path: path.clone(),
+            size_bytes: 4096,
+            kind: RawKind::HybridIso,
+            has_iso9660: true,
+            has_gpt: false,
+            has_mbr_sig: true,
+            has_mbr_table: true,
+            bootable_mbr: true,
+            has_eltorito: true,
+        });
+        app.extract_info = Some(IsoInfo {
+            path: path.clone(),
+            iso_size_bytes: 4096,
+            volume_label: Some("LINUX".into()),
+            total_content_bytes: 2048,
+            file_count: 3,
+            arch: crate::types::TargetArch::X64,
+            has_bootx64: true,
+            has_bootaa64: false,
+            has_bootia32: false,
+            has_bootmgr: false,
+            has_setup_exe: false,
+            has_isolinux_cfg: true,
+            has_syslinux_cfg: false,
+            has_boot_grub_cfg: false,
+            install_wim_path: None,
+            install_wim_size: None,
+            install_esd_path: None,
+            install_esd_size: None,
+            boot_wim_path: None,
+            oversized_files: Vec::new(),
+            recommended_scheme: PartitionScheme::Gpt,
+            recommended_fs: ResolvedFsMode::Fat32,
+            warnings: Vec::new(),
+        });
+        assert!(app.is_dual_linux());
+        assert_eq!(app.mode_label(), "raw (dd)");
+        let hits = render(&mut app, 80, 24);
+        assert!(
+            hits.iter()
+                .any(|(_, t)| matches!(t, Target::Key(KeyCode::Char('e'))))
+        );
+        assert!(
+            !hits
+                .iter()
+                .any(|(_, t)| matches!(t, Target::Field(FocusField::Scheme | FocusField::FsMode)))
+        );
+
+        press(&mut app, KeyCode::Char('e'));
+        assert!(app.use_extract());
+        assert_eq!(app.mode_label(), app.ui.extract_mode);
+        let hits = render(&mut app, 80, 24);
+        assert!(
+            hits.iter()
+                .any(|(_, t)| matches!(t, Target::Field(FocusField::Scheme | FocusField::FsMode)))
+        );
+        let note = hits
+            .iter()
+            .find(|(_, t)| matches!(t, Target::Key(KeyCode::Char('e'))))
+            .unwrap()
+            .0;
+        click(&mut app, &hits, note.x + 2, note.y + 1);
+        assert!(app.use_raw());
+        assert_eq!(app.mode_label(), "raw (dd)");
+    }
+
+    #[test]
     fn picker_click_respects_scroll_offset_and_iso_filter() {
         let dir = tempfile::tempdir().unwrap();
         for i in 0..24 {
@@ -1932,8 +2309,9 @@ mod tests {
         }
         fs::write(dir.path().join("skip.txt"), []).unwrap();
         fs::write(dir.path().join("win.ISO"), []).unwrap();
+        fs::write(dir.path().join("linux.img"), []).unwrap();
         let mut browser = Browser::open(dir.path().to_owned()).unwrap();
-        assert_eq!(browser.entries.len(), 26);
+        assert_eq!(browser.entries.len(), 27);
         browser.state.select(Some(24));
         let mut app = App::empty();
         app.screen = AppScreen::Browse(browser);

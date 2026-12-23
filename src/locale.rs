@@ -35,7 +35,8 @@ messages! {
     empty: " no drives found\n plug one in and press r", " дисков нет\n подключи флешку и нажми r";
     system: "system", "системный";
     readonly: "read only", "только чтение";
-    path: "path to iso", "путь к iso";
+    path: "path to iso / img", "путь к iso / img";
+    image_title: " 02  image ", " 02  образ ";
     browse: "o  browse", "o  открыть";
     files: "files", "файлов";
     suggested: "best fit", "выбор";
@@ -47,6 +48,17 @@ messages! {
     split: "fat32 + split wim", "fat32 + части wim";
     label: "volume label", "метка тома";
     portable: " 04  portable windows ", " 04  windows на usb ";
+    raw_image: " raw image ", " raw образ ";
+    raw_mode: "raw (dd)", "raw (dd)";
+    extract_mode: "linux extract", "linux extract";
+    extract_note: " linux extract\n\n iso files are copied to fat32 or ext4.\n uefi boot files are kept in /efi; legacy bios boot uses syslinux/extlinux or grub.\n\n fat32 keeps a single partition; ext4 creates an esp + ext4 root and preserves symlinks and permissions.",
+                  " linux extract\n\n файлы iso копируются на fat32 или ext4.\n файлы uefi остаются в /efi; legacy bios использует syslinux/extlinux или grub.\n\n fat32 — один раздел; ext4 — esp + ext4 и сохраняет симлинки и права.";
+    raw_hybrid: "hybrid iso (raw/dd)", "гибридный iso (raw/dd)";
+    raw_disk: "raw disk image (dd)", "образ диска (dd)";
+    raw_note: " raw/dd write\n\n the image is written byte-for-byte to the whole drive.\n no partitioning, formatting or file copying.\n\n partition table, file system, label and windows setup settings don't apply here.",
+              " запись raw/dd\n\n образ пишется побайтово на весь диск.\n без разметки, форматирования и копирования файлов.\n\n разметка, файловая система, метка и настройки установки windows здесь не действуют.";
+    extract_switch: "e  switch to linux extract", "e  режим linux extract";
+    raw_switch: "e  switch to raw (dd)", "e  режим raw (dd)";
     experimental: "experimental", "эксперимент";
     setup: " 04  windows setup ", " 04  установка windows ";
     hardware: "skip hardware checks", "без проверки железа";
@@ -89,7 +101,7 @@ messages! {
     supported: "supported", "поддерживается";
     disable: "turn off for uefi:ntfs", "отключи для uefi:ntfs";
     depends: "depends on the bootloader", "зависит от загрузчика";
-    select: "choose a drive and a windows iso", "выбери диск и образ windows";
+    select: "choose a drive and an image", "выбери диск и образ";
     scan_error: "can't list drives", "не удалось прочитать список дисков";
     no_drive: "choose a drive first. press r to refresh", "сначала выбери диск. r — обновить список";
     protected: "protected system drive", "системный диск защищён";
@@ -116,6 +128,8 @@ messages! {
     copy: "copying files", "копируем файлы";
     splitting: "splitting install.wim", "делим install.wim на части";
     post: "setting up boot files", "готовим загрузчик";
+    writing_image: "writing raw image", "записываем образ";
+    bootloader: "installing bootloader", "устанавливаем загрузчик";
     sync: "flushing writes", "завершаем запись";
     no_split: "install wimtools for fat32", "для fat32 нужен wimtools";
     no_efi: "no efi bootloader in iso", "в образе нет загрузчика efi";
@@ -170,6 +184,8 @@ impl Text {
             FlashPhase::CopyFiles => self.copy,
             FlashPhase::SplitWim => self.splitting,
             FlashPhase::PostProcess => self.post,
+            FlashPhase::InstallBootloader => self.bootloader,
+            FlashPhase::WriteRaw => self.writing_image,
             FlashPhase::SyncBuffers => self.sync,
             FlashPhase::Done => self.done,
         }

@@ -1,13 +1,15 @@
 pub mod cli;
 pub mod device;
 pub mod doctor;
+mod download;
+pub mod extract;
 pub mod flasher;
 pub mod iso;
 mod locale;
 pub mod partition;
+mod portable;
+pub mod raw;
 pub mod tui;
 pub mod types;
 pub mod unattend;
 mod verify;
-mod portable;
-mod download;

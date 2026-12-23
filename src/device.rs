@@ -53,7 +53,10 @@ impl BlockDevice {
         self.removable
             || self.hotplug
             || matches!(
-                self.transport.as_deref().map(|s| s.to_ascii_lowercase()).as_deref(),
+                self.transport
+                    .as_deref()
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref(),
                 Some("usb") | Some("mmc")
             )
     }
@@ -70,7 +73,11 @@ impl BlockDevice {
         let tran = self
             .transport
             .as_deref()
-            .unwrap_or(if self.dev_type == "loop" { "loop" } else { "disk" });
+            .unwrap_or(if self.dev_type == "loop" {
+                "loop"
+            } else {
+                "disk"
+            });
         format!(
             "{}  [{}]  {}  ({})",
             self.path.display(),
@@ -445,8 +452,14 @@ mod tests {
 
     #[test]
     fn test_partition_path_naming() {
-        assert_eq!(partition_path(Path::new("/dev/sdb"), 1), PathBuf::from("/dev/sdb1"));
-        assert_eq!(partition_path(Path::new("/dev/sdb"), 2), PathBuf::from("/dev/sdb2"));
+        assert_eq!(
+            partition_path(Path::new("/dev/sdb"), 1),
+            PathBuf::from("/dev/sdb1")
+        );
+        assert_eq!(
+            partition_path(Path::new("/dev/sdb"), 2),
+            PathBuf::from("/dev/sdb2")
+        );
         assert_eq!(
             partition_path(Path::new("/dev/nvme0n1"), 1),
             PathBuf::from("/dev/nvme0n1p1")

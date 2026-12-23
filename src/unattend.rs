@@ -125,7 +125,9 @@ pub fn generate_autounattend_xml(arch: &TargetArch, tweaks: &Win11Tweaks) -> Opt
             if tweaks.disable_telemetry {
                 xml.push_str("        <ProtectYourPC>3</ProtectYourPC>\n");
                 xml.push_str("        <HideEULAPage>true</HideEULAPage>\n");
-                xml.push_str("        <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>\n");
+                xml.push_str(
+                    "        <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>\n",
+                );
             }
             xml.push_str("      </OOBE>\n");
 
@@ -135,7 +137,9 @@ pub fn generate_autounattend_xml(arch: &TargetArch, tweaks: &Win11Tweaks) -> Opt
                 xml.push_str("        <LocalAccounts>\n");
                 xml.push_str("          <LocalAccount wcm:action=\"add\">\n");
                 xml.push_str(&format!("            <Name>{escaped}</Name>\n"));
-                xml.push_str(&format!("            <DisplayName>{escaped}</DisplayName>\n"));
+                xml.push_str(&format!(
+                    "            <DisplayName>{escaped}</DisplayName>\n"
+                ));
                 xml.push_str("            <Group>Administrators</Group>\n");
                 xml.push_str("            <Password>\n");
                 xml.push_str("              <Value></Value>\n");

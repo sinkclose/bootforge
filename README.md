@@ -29,11 +29,11 @@ cargo build --release
 cargo build --release --target x86_64-unknown-linux-gnu
 ```
 
-Required runtime tools: `util-linux` (`lsblk`, `sfdisk`, `wipefs`, `mount`, `umount`, `blockdev`), `dosfstools`, `ntfs-3g`, `wimtools` (for >4 GiB `install.wim` FAT32 splitting), `7zip` (`7z` or `7zz` for Windows UDF images).
+Required runtime tools: `util-linux` (`lsblk`, `sfdisk`, `wipefs`, `mount`, `umount`, `blockdev`), `dosfstools`, `ntfs-3g`, `wimtools` (for >4 GiB `install.wim` FAT32 splitting), `7zip` (`7z` or `7zz` for Windows UDF images). Linux extract mode additionally uses `e2fsprogs` (`mkfs.ext4`) for `--fs ext4`, `syslinux` for Legacy BIOS on FAT32, and `extlinux` for Legacy BIOS on ext4; `dildows-deployer doctor` reports their availability.
 
 To package a local build, install nFPM 2.49.2 and `envsubst`, build the matching
 `*-unknown-linux-musl` release target, then run
-`bash .github/package.sh x86_64 v1.0.0 target/dist` (or use `aarch64`).
+`bash .github/package.sh x86_64 v1.1.0 target/dist` (or use `aarch64`).
 
 ### Interactive TUI
 
@@ -52,7 +52,7 @@ Use a mouse-capable terminal (72 x 20 or larger) or navigate with `Tab` / `Shift
 Click a drive, setting or checkbox. Scroll over the drive list or ISO field to cycle choices.
 `O` opens the ISO browser; click a directory or file, or use arrows, `Enter` and `Backspace`.
 Click a text field to edit it; `Enter` applies changes and `Esc` cancels.
-`R` refreshes drives, `A` toggles all disks and `Q` quits setup.
+`R` refreshes drives, `A` toggles all disks, `E` switches between raw/DD and Linux extract for a hybrid Linux ISO, and `Q` quits setup.
 **Review & write** opens a separate erase confirmation. Check the target path and size
 before clicking **Erase and write** or pressing `Y`. `Esc` cancels.
 
@@ -74,6 +74,66 @@ partial files. The downloader checks the catalog size and inspects the ISO befor
 saving it in the current directory and selecting it. Existing files are never
 overwritten. Run without sudo to download as your own user. Inspection is not a
 signature check; compare the SHA-256 with the value published by Microsoft.
+
+### Linux images
+
+Linux/BSD ISOs support two modes:
+
+- **Raw/DD mode** (automatic for hybrid isohybrid ISOs and `.img`, `.raw`, `.dd`,
+  `.bin` disk images): the image is written byte-for-byte to the whole target
+  device with no partitioning, formatting or file copying. Use `--raw` to force
+  raw/DD mode for an image that is not auto-detected.
+- **Extract mode** (automatic for non-hybrid Linux/BSD ISOs, or force with
+  `--extract`): ISO files are copied to a FAT32 partition or an ext4 root + FAT32
+  EFI system partition, and bootloaders are installed. This is useful when raw
+  writing is undesirable or when the ISO is not isohybrid.
+
+```bash
+# Hybrid Linux ISO -> raw/DD byte-for-byte (auto-detected)
+sudo dildows-deployer flash /path/to/ubuntu.iso /dev/sdX
+
+# Force extract mode for a hybrid ISO
+sudo dildows-deployer flash /path/to/ubuntu.iso /dev/sdX --extract
+
+# Raw disk image -> raw/DD byte-for-byte
+sudo dildows-deployer flash /path/to/raspios.img /dev/sdX
+
+# Force raw/DD for another hybrid image
+sudo dildows-deployer flash /path/to/image.iso /dev/sdX --raw --verify
+```
+
+#### Linux extract mode
+
+- `--fs auto` (default): uses FAT32 for a single partition unless any ISO file is
+  larger than 4 GiB, in which case it uses ext4 + FAT32 ESP. `--fs fat32` forces
+  FAT32 (fails if a file is too large); `--fs ext4` forces ext4 + ESP; `--fs ntfs`
+  is not supported for Linux extract.
+- UEFI boot files from `/EFI` are copied to the FAT32 root (`/EFI/...`) or to the
+  ESP (`/EFI/...`). For Legacy BIOS boot, `isolinux`/`syslinux` configurations are
+  prepared under `/syslinux`; `syslinux` (FAT32) or `extlinux` (ext4) is installed
+  when available, with a GRUB `i386-pc` fallback when the ISO has a GRUB config.
+  If no BIOS bootloader tool is installed, the drive still boots via UEFI and the
+  tool prints a note.
+- ext4 preserves symlinks and file permissions. FAT32 dereferences file symlinks
+  and skips self-referential directory symlinks that FAT cannot represent.
+- Volume label defaults to the original ISO volume label (or the ISO file name),
+  sanitized to the filesystem limit, so labels referenced by boot configs are
+  retained when they fit. Use `--label` to override.
+- All Linux extract options (`--fs`, `--scheme`, `--label`) are ignored/rejected in
+  raw mode; Windows installer options do not apply to Linux extract mode.
+- In the TUI, press `e` to switch between raw/DD and Linux extract for a hybrid
+  Linux ISO (or click the mode note). The mode is also shown in the details panel
+  and confirmation dialog.
+
+The target must be at least as large as the image/content. `--dry-run` shows the
+plan without writing, `--check-blocks` scans the whole drive first, and `--verify`
+compares the written bytes/data after unmounting. In raw/DD mode verification
+compares the SHA-256 of the written bytes with the source image; in extract mode
+it remounts the written filesystems read-only and verifies SHA-256 of every copied
+file. Windows installer options (`--scheme` for raw, `--fs ntfs`, installer tweaks,
+`--drivers`, `--legacy-bios`, `--windows-to-go`) do not apply to Linux modes.
+Linux extract needs `mkfs.ext4` (`e2fsprogs`) for `--fs ext4`, `syslinux` for
+Legacy BIOS on FAT32, and `extlinux` for Legacy BIOS on ext4.
 
 ### Windows To Go (experimental)
 
@@ -107,10 +167,23 @@ dildows-deployer list
 dildows-deployer list --all
 
 # Inspect a Windows ISO (arch x64/ARM64, bootloaders, install.wim/esd size)
+# or a hybrid ISO / raw disk image (MBR/GPT, ISO9660, El Torito)
 dildows-deployer inspect /path/to/Windows.iso
+dildows-deployer inspect /path/to/ubuntu.iso
 
 # Flash (auto: FAT32 + WIM split for Secure Boot, or NTFS + UEFI:NTFS)
 sudo dildows-deployer flash /path/to/Windows.iso /dev/sdX
+
+# Hybrid Linux ISO or raw disk image (auto-detected, raw/DD byte-for-byte)
+sudo dildows-deployer flash /path/to/ubuntu.iso /dev/sdX
+sudo dildows-deployer flash /path/to/raspios.img /dev/sdX
+
+# Force raw/DD mode for another hybrid image
+sudo dildows-deployer flash /path/to/image.iso /dev/sdX --raw
+
+# Force Linux extract mode (copy files + install bootloader) on FAT32 or ext4
+sudo dildows-deployer flash /path/to/ubuntu.iso /dev/sdX --extract
+sudo dildows-deployer flash /path/to/ubuntu.iso /dev/sdX --extract --fs ext4 --verify
 
 # Flash with Windows 11 bypasses (TPM/SecureBoot/RAM/CPU + BypassNRO)
 sudo dildows-deployer flash /path/to/Win11_ARM64.iso /dev/sdX \
@@ -135,11 +208,13 @@ dildows-deployer flash /path/to/Windows.iso /dev/sdX --dry-run
 ### Flash Flags
 
 - `--check-blocks` — Read the whole target before erasing, stopping on the first I/O error. This does not test writes or detect fake capacity.
-- `--verify` — Flush and remount read-only, then compare SHA-256 hashes. Copied files are hashed from the ISO stream; generated files (including split WIMs and applied Windows files) are hashed before unmount and checked for persistence. The raw UEFI:NTFS image is compared byte-for-byte.
+- `--verify` — Flush and remount read-only, then compare SHA-256 hashes. Copied files are hashed from the ISO stream; generated files (including split WIMs and applied Windows files) are hashed before unmount and checked for persistence. The raw UEFI:NTFS image is compared byte-for-byte. In raw/DD mode the written image bytes are read back and compared by SHA-256 with the source.
+- `--raw` — Write a hybrid Linux ISO or raw disk image byte-for-byte (auto-detected when omitted)
+- `--extract` — Extract a Linux/BSD ISO to FAT32 or ext4 + ESP and install a bootloader
 - `--windows-to-go <INDEX>` — Apply the selected 1-based x64 Windows image instead of creating an installer.
 - `--scheme <gpt|mbr>` — Partition table (default: `gpt`)
-- `--fs <auto|fat32|ntfs>` — Filesystem mode (default: `auto`)
-- `--label <LABEL>` — Volume label (default: `WIN_INSTALL`)
+- `--fs <auto|fat32|ntfs|ext4>` — Filesystem mode (default: `auto`; Windows supports `fat32`/`ntfs`, Linux extract supports `fat32`/`ext4`)
+- `--label <LABEL>` — Volume label (Windows default: `WIN_INSTALL`; Linux extract default: ISO volume label or file name)
 - `--bypass-win11` — Enable `--bypass-hw` and `--bypass-nro`
 - `--bypass-hw` — Bypass TPM 2.0, Secure Boot, RAM, CPU, and Storage checks
 - `--bypass-nro` — Bypass Microsoft Account / internet requirement
