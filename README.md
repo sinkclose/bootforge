@@ -33,7 +33,7 @@ Required runtime tools: `util-linux` (`lsblk`, `sfdisk`, `wipefs`, `mount`, `umo
 
 To package a local build, install nFPM 2.49.2 and `envsubst`, build the matching
 `*-unknown-linux-musl` release target, then run
-`bash .github/package.sh x86_64 v0.1.0 target/dist` (or use `aarch64`).
+`bash .github/package.sh x86_64 v1.0.0 target/dist` (or use `aarch64`).
 
 ### Interactive TUI
 
